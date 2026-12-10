@@ -1,7 +1,7 @@
 /**
  * Zero-DB Lightweight Library Store
  * Hot in-memory Map backed by atomic JSON persistence (server/data/libraries.json).
- * Zero external database setup required.
+ * Supports both 6-digit guest rooms ("839204") and isolated Google Account personal rooms ("acct_<16hex>").
  */
 
 const fs = require('fs');
@@ -9,20 +9,30 @@ const path = require('path');
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'libraries.json');
+const ACCOUNT_ROOM_REGEX = /^acct_[a-f0-9]{12,24}$/;
 
-const libraries = new Map(); // roomCode -> { likedTracks: Track[], playlists: Playlist[], updatedAt: number }
+const libraries = new Map();
 let saveTimer = null;
 
 function sanitizeRoomCode(raw) {
-  const digits = String(raw || '').replace(/\D/g, '');
+  const trimmed = String(raw || '').trim();
+  if (ACCOUNT_ROOM_REGEX.test(trimmed)) {
+    return trimmed;
+  }
+  const digits = trimmed.replace(/\D/g, '');
   return digits.length === 6 ? digits : '000000';
+}
+
+function isPersonalAccountRoom(code) {
+  return ACCOUNT_ROOM_REGEX.test(String(code || '').trim());
 }
 
 function createEmptyLibrary() {
   return {
     likedTracks: [],
     playlists: [],
-    updatedAt: Date.now(),
+    joinedRooms: [],
+    updatedAt: 0,
   };
 }
 
@@ -37,6 +47,7 @@ function loadFromDisk() {
           libraries.set(roomCode, {
             likedTracks: Array.isArray(lib.likedTracks) ? lib.likedTracks : [],
             playlists: Array.isArray(lib.playlists) ? lib.playlists : [],
+            joinedRooms: Array.isArray(lib.joinedRooms) ? lib.joinedRooms : [],
             updatedAt: Number(lib.updatedAt) || Date.now(),
           });
         }
@@ -78,6 +89,7 @@ function saveLibrary(rawRoomCode, incoming) {
   const next = {
     likedTracks: Array.isArray(incoming?.likedTracks) ? incoming.likedTracks : [],
     playlists: Array.isArray(incoming?.playlists) ? incoming.playlists : [],
+    joinedRooms: Array.isArray(incoming?.joinedRooms) ? incoming.joinedRooms : [],
     updatedAt: Date.now(),
   };
   libraries.set(code, next);
@@ -86,6 +98,8 @@ function saveLibrary(rawRoomCode, incoming) {
 }
 
 module.exports = {
+  ACCOUNT_ROOM_REGEX,
+  isPersonalAccountRoom,
   sanitizeRoomCode,
   getLibrary,
   saveLibrary,

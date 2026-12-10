@@ -151,13 +151,10 @@ test('3. End-to-End Sub-15ms WebSocket Room Pairing, Remote Control & Library Sy
   const remoteWelcome = await remoteWelcomePromise;
   assert.equal(remoteWelcome.devices.length, 2);
 
-  // Verify LAN Room Discovery endpoint
+  // Verify same-network LAN Room Discovery is disabled (no rooms leaked across same network)
   const roomsRes = await fetch(`${httpBase}/api/rooms`);
   const roomsBody = await roomsRes.json();
-  const foundRoom = roomsBody.rooms.find((r) => r.roomCode === '839204');
-  assert.ok(foundRoom);
-  assert.equal(foundRoom.deviceCount, 2);
-  assert.equal(foundRoom.primaryPlayerName, 'PC Studio');
+  assert.deepEqual(roomsBody.rooms, []);
 
   // Measure Ping -> Pong WebSocket latency
   const pingStart = Date.now();

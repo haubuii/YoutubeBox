@@ -14,7 +14,7 @@ import {
   View,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { EdgeInsets } from 'react-native-safe-area-context';
 import {
   ConnectedDevice,
@@ -31,6 +31,7 @@ import {
 import { ConnectDeviceList } from './ConnectDeviceList';
 
 export type PlayerSubView = 'player' | 'queue' | 'devices';
+type SidePanelTab = 'queue' | 'devices';
 
 interface ScrubBarProps {
   ratio: number;
@@ -257,12 +258,19 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 }) => {
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const [subView, setSubView] = useState<PlayerSubView>(initialSubView);
+  const [sideTab, setSideTab] = useState<SidePanelTab>('queue');
   const [seekPreviewRatio, setSeekPreviewRatio] = useState<number | null>(null);
   const lastNonZeroVolRef = useRef<number>(0.8);
+
+  // Split 2-column layout activates on wide screens (Desktop Web, Tablet, or Phone rotated to Landscape)
+  const isSplitLayout = winWidth >= 740;
+  const isLandscape = winWidth > winHeight;
+  const isCompactHeight = isSplitLayout && winHeight < 540;
 
   useEffect(() => {
     if (visible) {
       setSubView(initialSubView);
+      setSideTab(initialSubView === 'devices' ? 'devices' : 'queue');
     }
   }, [visible, initialSubView]);
 
@@ -275,6 +283,11 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
 
   const accentColor =
     deviceRole === 'remote' ? glassTheme.accent.cyan : glassTheme.accent.emerald;
+  const accentSoftBg =
+    deviceRole === 'remote'
+      ? glassTheme.accent.cyanSoft
+      : glassTheme.accent.emeraldSoft;
+
   const progressRatio =
     durationMs > 0 && Number.isFinite(positionMs)
       ? Math.min(1, Math.max(0, positionMs / durationMs))
@@ -284,22 +297,305 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       ? Math.round(seekPreviewRatio * durationMs)
       : positionMs;
 
-  const topSafePadding =
-    Math.max(safeInsets.top, Platform.OS === 'ios' ? 60 : 18) + 6;
-  const bottomSafePadding =
-    Math.max(safeInsets.bottom, Platform.OS === 'ios' ? 32 : 16) + 8;
-
-  const availableArtworkBudget = winHeight - topSafePadding - bottomSafePadding - 320;
-  const artworkSize = Math.max(
-    190,
-    Math.min(winWidth - 56, availableArtworkBudget, 310)
+  // Respect Dynamic Island in both portrait (top inset) and landscape (left/right insets)
+  const topSafePadding = isCompactHeight
+    ? Math.max(safeInsets.top, 10) + 2
+    : Math.max(safeInsets.top, Platform.OS === 'ios' && !isLandscape ? 58 : 18) + 6;
+  const bottomSafePadding = isCompactHeight
+    ? Math.max(safeInsets.bottom, 10) + 4
+    : Math.max(safeInsets.bottom, Platform.OS === 'ios' && !isLandscape ? 30 : 16) + 8;
+  const horizontalLeftPadding = Math.max(
+    safeInsets.left + 14,
+    isSplitLayout ? (isCompactHeight ? 22 : 32) : 24
   );
+  const horizontalRightPadding = Math.max(
+    safeInsets.right + 14,
+    isSplitLayout ? (isCompactHeight ? 22 : 32) : 24
+  );
+
+  // Artwork sizing per layout mode
+  const containerMaxWidth = isSplitLayout ? 1180 : 500;
+  const effectiveTotalWidth = Math.min(winWidth, containerMaxWidth);
+  const leftPaneWidth = isSplitLayout
+    ? (effectiveTotalWidth - horizontalLeftPadding - horizontalRightPadding - 28) * 0.52
+    : effectiveTotalWidth - horizontalLeftPadding - horizontalRightPadding;
+
+  const availableArtworkBudget = isSplitLayout
+    ? winHeight - topSafePadding - bottomSafePadding - 295
+    : winHeight - topSafePadding - bottomSafePadding - 320;
+
+  const artworkSize = isCompactHeight
+    ? Math.max(88, Math.min(126, winHeight - topSafePadding - bottomSafePadding - 210))
+    : Math.max(
+        185,
+        Math.min(
+          leftPaneWidth - (isSplitLayout ? 24 : 8),
+          availableArtworkBudget,
+          isSplitLayout ? 350 : 320
+        )
+      );
 
   const displayQueue: Track[] = queue.some((t) => t.id === track.id)
     ? queue
     : [track, ...queue];
 
   const cropLetterbox = isLetterboxedYoutubeThumb(track.thumbnailUrl);
+
+  const renderAutoplayChip = () => (
+    <Pressable
+      onPress={onToggleAutoplay}
+      hitSlop={10}
+      style={[
+        styles.autoplayChip,
+        isAutoplay && {
+          borderColor: accentColor,
+          backgroundColor: accentSoftBg,
+        },
+      ]}
+    >
+      {isRefreshingQueue ? (
+        <ActivityIndicator size="small" color={accentColor} />
+      ) : (
+        <Ionicons
+          name="infinite"
+          size={15}
+          color={isAutoplay ? accentColor : glassTheme.text.muted}
+        />
+      )}
+      <Text
+        style={[
+          styles.autoplayChipText,
+          { color: isAutoplay ? accentColor : glassTheme.text.muted },
+        ]}
+      >
+        Tự động
+      </Text>
+    </Pressable>
+  );
+
+  const renderQueueList = () => (
+    <FlatList
+      data={displayQueue}
+      keyExtractor={(item, idx) => `${item.id}_${idx}`}
+      keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={styles.queueListContent}
+      renderItem={({ item }) => {
+        const active = item.id === track.id;
+        const cropThumb = isLetterboxedYoutubeThumb(item.thumbnailUrl);
+        return (
+          <Pressable
+            onPress={() => onPlayQueueTrack(item)}
+            style={({ pressed }) => [
+              styles.queueRow,
+              active && { backgroundColor: accentSoftBg },
+              pressed && { opacity: 0.78 },
+            ]}
+          >
+            <View style={styles.queueThumbWrap}>
+              <Image
+                source={{ uri: item.thumbnailUrl }}
+                resizeMode="cover"
+                style={[
+                  styles.queueThumb,
+                  cropThumb && styles.artworkCropLetterbox,
+                ]}
+              />
+            </View>
+            <View style={styles.queueInfo}>
+              <Text
+                numberOfLines={1}
+                style={[styles.queueTitle, active && { color: accentColor }]}
+              >
+                {item.title}
+              </Text>
+              <Text numberOfLines={1} style={styles.queueArtist}>
+                {item.artist}
+                {item.durationSeconds > 0
+                  ? ` • ${formatDuration(item.durationSeconds)}`
+                  : ''}
+                {item.addedBy && connectedDevices.length > 1
+                  ? ` • ${item.addedBy}`
+                  : ''}
+              </Text>
+            </View>
+
+            {active ? (
+              <Ionicons name="volume-medium" size={18} color={accentColor} />
+            ) : (
+              displayQueue.length > 1 && (
+                <Pressable
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    onRemoveFromQueue(item.id);
+                  }}
+                  hitSlop={10}
+                  style={styles.queueRemoveBtn}
+                >
+                  <Ionicons
+                    name="close"
+                    size={18}
+                    color={glassTheme.text.muted}
+                  />
+                </Pressable>
+              )
+            )}
+          </Pressable>
+        );
+      }}
+    />
+  );
+
+  const renderControlsCluster = () => (
+    <View
+      style={[
+        styles.controlsCluster,
+        isCompactHeight && styles.controlsClusterCompact,
+      ]}
+    >
+      {/* In portrait or tall desktop split: Title + Like sits directly above ScrubBar */}
+      {!isCompactHeight && (
+        <View style={styles.titleRow}>
+          <View style={styles.titleCol}>
+            <Text numberOfLines={2} style={styles.trackTitle}>
+              {track.title}
+            </Text>
+            <Text numberOfLines={1} style={styles.trackArtist}>
+              {track.artist}
+            </Text>
+          </View>
+
+          <Pressable onPress={onToggleLike} hitSlop={12} style={styles.heartBtn}>
+            <Ionicons
+              name={isLiked ? 'heart' : 'heart-outline'}
+              size={25}
+              color={isLiked ? glassTheme.accent.rose : glassTheme.text.secondary}
+            />
+          </Pressable>
+        </View>
+      )}
+
+      {/* Progress Scrub Bar */}
+      <View style={styles.seekSection}>
+        <ScrubBar
+          ratio={progressRatio}
+          accentColor={accentColor}
+          trackHeight={4}
+          thumbSize={11}
+          liveChange={false}
+          onPreviewRatio={setSeekPreviewRatio}
+          onChangeRatio={(r) => {
+            if (durationMs > 0) {
+              onSeek(Math.round(r * durationMs));
+            }
+          }}
+        />
+        <View style={styles.timeRow}>
+          <Text style={styles.timeText}>{formatMillis(displayedPositionMs)}</Text>
+          <Text style={styles.timeText}>{formatMillis(durationMs)}</Text>
+        </View>
+      </View>
+
+      {/* Transport Controls */}
+      <View
+        style={[
+          styles.transportRow,
+          isSplitLayout && !isCompactHeight && styles.transportRowWide,
+        ]}
+      >
+        <Pressable onPress={onToggleShuffle} hitSlop={10} style={styles.sideControl}>
+          <Ionicons
+            name="shuffle"
+            size={isCompactHeight ? 20 : 22}
+            color={isShuffle ? accentColor : glassTheme.text.muted}
+          />
+        </Pressable>
+
+        <Pressable onPress={onPrevious} hitSlop={10} style={styles.skipControl}>
+          <Ionicons
+            name="play-skip-back"
+            size={isCompactHeight ? 26 : 30}
+            color={glassTheme.text.primary}
+          />
+        </Pressable>
+
+        <Pressable
+          onPress={onTogglePlayPause}
+          style={({ pressed }) => [
+            styles.mainPlayBtn,
+            isCompactHeight && styles.mainPlayBtnCompact,
+            { backgroundColor: '#FFFFFF' },
+            pressed && { transform: [{ scale: 0.95 }] },
+          ]}
+        >
+          {isBuffering && deviceRole === 'player' ? (
+            <ActivityIndicator size="small" color="#05070D" />
+          ) : (
+            <Ionicons
+              name={isPlaying ? 'pause' : 'play'}
+              size={isCompactHeight ? 26 : 30}
+              color="#05070D"
+              style={!isPlaying ? { marginLeft: 3 } : undefined}
+            />
+          )}
+        </Pressable>
+
+        <Pressable onPress={onNext} hitSlop={10} style={styles.skipControl}>
+          <Ionicons
+            name="play-skip-forward"
+            size={isCompactHeight ? 26 : 30}
+            color={glassTheme.text.primary}
+          />
+        </Pressable>
+
+        <Pressable onPress={onCycleRepeat} hitSlop={10} style={styles.sideControl}>
+          <View>
+            <Ionicons
+              name="repeat"
+              size={isCompactHeight ? 20 : 22}
+              color={repeatMode !== 'off' ? accentColor : glassTheme.text.muted}
+            />
+            {repeatMode === 'one' && (
+              <Text style={[styles.repeatOneTag, { color: accentColor }]}>1</Text>
+            )}
+          </View>
+        </Pressable>
+      </View>
+
+      {/* Minimal Borderless Apple-Music-Style Volume Slider */}
+      <View style={styles.volumeRow}>
+        <Pressable
+          onPress={() =>
+            onSetVolume(safeVolume > 0.01 ? 0 : lastNonZeroVolRef.current)
+          }
+          hitSlop={10}
+        >
+          <Ionicons
+            name={safeVolume === 0 ? 'volume-mute' : 'volume-low'}
+            size={17}
+            color={glassTheme.text.muted}
+          />
+        </Pressable>
+        <View style={styles.volumeSliderWrap}>
+          <ScrubBar
+            ratio={safeVolume}
+            accentColor="rgba(244,247,255,0.75)"
+            trackHeight={4}
+            thumbSize={10}
+            liveChange
+            onChangeRatio={(r) => onSetVolume(r)}
+          />
+        </View>
+        <Pressable onPress={() => onSetVolume(1)} hitSlop={10}>
+          <Ionicons
+            name="volume-high"
+            size={17}
+            color={glassTheme.text.muted}
+          />
+        </Pressable>
+      </View>
+    </View>
+  );
 
   return (
     <Modal
@@ -309,7 +605,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
       statusBarTranslucent
       transparent
       onRequestClose={() => {
-        if (subView !== 'player') {
+        if (!isSplitLayout && subView !== 'player') {
           setSubView('player');
         } else {
           onClose();
@@ -332,18 +628,28 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
           style={[
             styles.container,
             {
+              maxWidth: containerMaxWidth,
               paddingTop: topSafePadding,
               paddingBottom: bottomSafePadding,
+              paddingLeft: horizontalLeftPadding,
+              paddingRight: horizontalRightPadding,
             },
           ]}
         >
-          {Platform.OS !== 'web' && <View style={styles.grabberPill} />}
+          {Platform.OS !== 'web' && !isCompactHeight && (
+            <View style={styles.grabberPill} />
+          )}
 
-          {/* Minimal Header — Zero duplicate controls */}
-          <View style={styles.header}>
+          {/* Top Bar */}
+          <View
+            style={[
+              styles.header,
+              isCompactHeight && { height: 34, marginBottom: 4 },
+            ]}
+          >
             <Pressable
               onPress={() => {
-                if (subView !== 'player') {
+                if (!isSplitLayout && subView !== 'player') {
                   setSubView('player');
                 } else {
                   onClose();
@@ -353,14 +659,20 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
               style={styles.headerIconBtn}
             >
               <Ionicons
-                name={subView !== 'player' ? 'chevron-back' : 'chevron-down'}
+                name={
+                  !isSplitLayout && subView !== 'player'
+                    ? 'chevron-back'
+                    : 'chevron-down'
+                }
                 size={26}
                 color={glassTheme.text.primary}
               />
             </Pressable>
 
             <Text numberOfLines={1} style={styles.headerTitle}>
-              {subView === 'queue'
+              {isSplitLayout
+                ? ''
+                : subView === 'queue'
                 ? queueMode === 'playlist'
                   ? `Playlist (${displayQueue.length})`
                   : `Tiếp theo (${displayQueue.length})`
@@ -369,352 +681,315 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                 : ''}
             </Text>
 
-            {subView === 'queue' ? (
+            {isSplitLayout ? (
               <Pressable
-                onPress={onToggleAutoplay}
+                onPress={() =>
+                  setSideTab((prev) => (prev === 'devices' ? 'queue' : 'devices'))
+                }
                 hitSlop={10}
                 style={[
-                  styles.autoplayChip,
-                  isAutoplay && {
+                  styles.headerSpeakerChip,
+                  sideTab === 'devices' && {
                     borderColor: accentColor,
-                    backgroundColor:
-                      deviceRole === 'remote'
-                        ? glassTheme.accent.cyanSoft
-                        : glassTheme.accent.emeraldSoft,
+                    backgroundColor: accentSoftBg,
                   },
                 ]}
               >
-                {isRefreshingQueue ? (
-                  <ActivityIndicator size="small" color={accentColor} />
-                ) : (
-                  <Ionicons
-                    name="infinite"
-                    size={16}
-                    color={isAutoplay ? accentColor : glassTheme.text.muted}
-                  />
-                )}
+                <Ionicons
+                  name={
+                    deviceRole === 'remote' ? 'tv-outline' : 'volume-medium-outline'
+                  }
+                  size={15}
+                  color={accentColor}
+                />
                 <Text
-                  style={[
-                    styles.autoplayChipText,
-                    { color: isAutoplay ? accentColor : glassTheme.text.muted },
-                  ]}
+                  numberOfLines={1}
+                  style={[styles.headerSpeakerText, { color: accentColor }]}
                 >
-                  Tự động
+                  {activeSpeakerLabel}
                 </Text>
               </Pressable>
+            ) : subView === 'queue' ? (
+              renderAutoplayChip()
             ) : (
               <View style={styles.headerSpacer} />
             )}
           </View>
 
-          {/* SUB-VIEW 1: SPOTIFY CONNECT DEVICE PICKER */}
-          {subView === 'devices' && (
-            <View style={styles.subSheetContainer}>
-              <ConnectDeviceList
-                devices={connectedDevices}
-                selfDeviceId={selfDeviceId}
-                roomCode={roomCode}
-                wsRttMs={wsRttMs}
-                onSelectDevice={(targetId) => {
-                  onSelectOutputDevice(targetId);
-                  setSubView('player');
-                }}
-                onOpenPairingSettings={onOpenRemoteHub}
-              />
-            </View>
-          )}
-
-          {/* SUB-VIEW 2: CLEAN EDGE-TO-EDGE SONG QUEUE */}
-          {subView === 'queue' && (
-            <View style={styles.subSheetContainer}>
-              <FlatList
-                data={displayQueue}
-                keyExtractor={(item, idx) => `${item.id}_${idx}`}
-                keyboardShouldPersistTaps="handled"
-                showsVerticalScrollIndicator={false}
-                contentContainerStyle={styles.queueListContent}
-                renderItem={({ item }) => {
-                  const active = item.id === track.id;
-                  const cropThumb = isLetterboxedYoutubeThumb(item.thumbnailUrl);
-                  return (
-                    <Pressable
-                      onPress={() => onPlayQueueTrack(item)}
-                      style={({ pressed }) => [
-                        styles.queueRow,
-                        active && {
-                          backgroundColor:
-                            deviceRole === 'remote'
-                              ? glassTheme.accent.cyanSoft
-                              : glassTheme.accent.emeraldSoft,
-                        },
-                        pressed && { opacity: 0.78 },
-                      ]}
-                    >
-                      <View style={styles.queueThumbWrap}>
-                        <Image
-                          source={{ uri: item.thumbnailUrl }}
-                          resizeMode="cover"
-                          style={[
-                            styles.queueThumb,
-                            cropThumb && styles.artworkCropLetterbox,
-                          ]}
-                        />
-                      </View>
-                      <View style={styles.queueInfo}>
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.queueTitle, active && { color: accentColor }]}
-                        >
-                          {item.title}
-                        </Text>
-                        <Text numberOfLines={1} style={styles.queueArtist}>
-                          {item.artist}
-                          {item.durationSeconds > 0
-                            ? ` • ${formatDuration(item.durationSeconds)}`
-                            : ''}
-                        </Text>
-                      </View>
-
-                      {active ? (
-                        <Ionicons
-                          name="volume-medium"
-                          size={18}
-                          color={accentColor}
-                        />
-                      ) : (
-                        displayQueue.length > 1 && (
-                          <Pressable
-                            onPress={(e) => {
-                              e.stopPropagation();
-                              onRemoveFromQueue(item.id);
-                            }}
-                            hitSlop={10}
-                            style={styles.queueRemoveBtn}
-                          >
-                            <Ionicons
-                              name="close"
-                              size={18}
-                              color={glassTheme.text.muted}
-                            />
-                          </Pressable>
-                        )
-                      )}
-                    </Pressable>
-                  );
-                }}
-              />
-            </View>
-          )}
-
-          {/* SUB-VIEW 3: MINIMAL PLAYER STAGE */}
-          {subView === 'player' && (
-            <View style={styles.stage}>
-              {/* Full-bleed Square Cover Art (auto-crops YouTube 4:3 black bars) */}
+          {/* ================================================================ */}
+          {/* WIDE / LANDSCAPE 2-COLUMN SPLIT LAYOUT (Desktop Web & Rotated Phone) */}
+          {/* ================================================================ */}
+          {isSplitLayout ? (
+            <View
+              style={[
+                styles.splitBody,
+                isCompactHeight && { gap: 18 },
+              ]}
+            >
+              {/* LEFT PANE: Cover Art + Transport Controls */}
               <View
                 style={[
-                  styles.artworkFrame,
-                  { width: artworkSize, height: artworkSize },
+                  styles.splitLeftPane,
+                  isCompactHeight && { justifyContent: 'space-evenly', gap: 8 },
                 ]}
               >
-                <Image
-                  source={{ uri: track.thumbnailUrl }}
-                  resizeMode="cover"
-                  style={[
-                    styles.artwork,
-                    cropLetterbox && styles.artworkCropLetterbox,
-                  ]}
-                />
-              </View>
+                {isCompactHeight ? (
+                  /* Phone Landscape Compact Media Header: Artwork side-by-side with Title/Artist/Heart */
+                  <View style={styles.compactMediaRow}>
+                    <View
+                      style={[
+                        styles.artworkFrame,
+                        {
+                          width: artworkSize,
+                          height: artworkSize,
+                          borderRadius: 16,
+                          alignSelf: 'flex-start',
+                        },
+                      ]}
+                    >
+                      <Image
+                        source={{ uri: track.thumbnailUrl }}
+                        resizeMode="cover"
+                        style={[
+                          styles.artwork,
+                          cropLetterbox && styles.artworkCropLetterbox,
+                        ]}
+                      />
+                    </View>
 
-              {/* Track Info + Controls Group */}
-              <View style={styles.controlsCluster}>
-                {/* Title + Like */}
-                <View style={styles.titleRow}>
-                  <View style={styles.titleCol}>
-                    <Text numberOfLines={2} style={styles.trackTitle}>
-                      {track.title}
-                    </Text>
-                    <Text numberOfLines={1} style={styles.trackArtist}>
-                      {track.artist}
-                    </Text>
+                    <View style={styles.compactTitleCol}>
+                      <Text numberOfLines={2} style={styles.compactTrackTitle}>
+                        {track.title}
+                      </Text>
+                      <Text numberOfLines={1} style={styles.trackArtist}>
+                        {track.artist}
+                      </Text>
+                    </View>
+
+                    <Pressable
+                      onPress={onToggleLike}
+                      hitSlop={12}
+                      style={styles.heartBtn}
+                    >
+                      <Ionicons
+                        name={isLiked ? 'heart' : 'heart-outline'}
+                        size={24}
+                        color={
+                          isLiked ? glassTheme.accent.rose : glassTheme.text.secondary
+                        }
+                      />
+                    </Pressable>
                   </View>
-
-                  <Pressable onPress={onToggleLike} hitSlop={12} style={styles.heartBtn}>
-                    <Ionicons
-                      name={isLiked ? 'heart' : 'heart-outline'}
-                      size={25}
-                      color={isLiked ? glassTheme.accent.rose : glassTheme.text.secondary}
-                    />
-                  </Pressable>
-                </View>
-
-                {/* Progress Scrub Bar */}
-                <View style={styles.seekSection}>
-                  <ScrubBar
-                    ratio={progressRatio}
-                    accentColor={accentColor}
-                    trackHeight={4}
-                    thumbSize={11}
-                    liveChange={false}
-                    onPreviewRatio={setSeekPreviewRatio}
-                    onChangeRatio={(r) => {
-                      if (durationMs > 0) {
-                        onSeek(Math.round(r * durationMs));
-                      }
-                    }}
-                  />
-                  <View style={styles.timeRow}>
-                    <Text style={styles.timeText}>{formatMillis(displayedPositionMs)}</Text>
-                    <Text style={styles.timeText}>{formatMillis(durationMs)}</Text>
-                  </View>
-                </View>
-
-                {/* Transport Controls */}
-                <View style={styles.transportRow}>
-                  <Pressable onPress={onToggleShuffle} hitSlop={10} style={styles.sideControl}>
-                    <Ionicons
-                      name="shuffle"
-                      size={22}
-                      color={isShuffle ? accentColor : glassTheme.text.muted}
-                    />
-                  </Pressable>
-
-                  <Pressable onPress={onPrevious} hitSlop={10} style={styles.skipControl}>
-                    <Ionicons
-                      name="play-skip-back"
-                      size={30}
-                      color={glassTheme.text.primary}
-                    />
-                  </Pressable>
-
-                  <Pressable
-                    onPress={onTogglePlayPause}
-                    style={({ pressed }) => [
-                      styles.mainPlayBtn,
-                      { backgroundColor: '#FFFFFF' },
-                      pressed && { transform: [{ scale: 0.95 }] },
+                ) : (
+                  /* Desktop / Tablet Tall Split: Generous Centered Square Cover Art */
+                  <View
+                    style={[
+                      styles.artworkFrame,
+                      { width: artworkSize, height: artworkSize },
                     ]}
                   >
-                    {isBuffering && deviceRole === 'player' ? (
-                      <ActivityIndicator size="small" color="#05070D" />
-                    ) : (
-                      <Ionicons
-                        name={isPlaying ? 'pause' : 'play'}
-                        size={30}
-                        color="#05070D"
-                        style={!isPlaying ? { marginLeft: 3 } : undefined}
-                      />
-                    )}
-                  </Pressable>
-
-                  <Pressable onPress={onNext} hitSlop={10} style={styles.skipControl}>
-                    <Ionicons
-                      name="play-skip-forward"
-                      size={30}
-                      color={glassTheme.text.primary}
-                    />
-                  </Pressable>
-
-                  <Pressable onPress={onCycleRepeat} hitSlop={10} style={styles.sideControl}>
-                    <View>
-                      <Ionicons
-                        name="repeat"
-                        size={22}
-                        color={repeatMode !== 'off' ? accentColor : glassTheme.text.muted}
-                      />
-                      {repeatMode === 'one' && (
-                        <Text style={[styles.repeatOneTag, { color: accentColor }]}>1</Text>
-                      )}
-                    </View>
-                  </Pressable>
-                </View>
-
-                {/* Minimal Borderless Apple-Music-Style Volume Slider */}
-                <View style={styles.volumeRow}>
-                  <Pressable
-                    onPress={() =>
-                      onSetVolume(safeVolume > 0.01 ? 0 : lastNonZeroVolRef.current)
-                    }
-                    hitSlop={10}
-                  >
-                    <Ionicons
-                      name={safeVolume === 0 ? 'volume-mute' : 'volume-low'}
-                      size={17}
-                      color={glassTheme.text.muted}
-                    />
-                  </Pressable>
-                  <View style={styles.volumeSliderWrap}>
-                    <ScrubBar
-                      ratio={safeVolume}
-                      accentColor="rgba(244,247,255,0.75)"
-                      trackHeight={4}
-                      thumbSize={10}
-                      liveChange
-                      onChangeRatio={(r) => onSetVolume(r)}
+                    <Image
+                      source={{ uri: track.thumbnailUrl }}
+                      resizeMode="cover"
+                      style={[
+                        styles.artwork,
+                        cropLetterbox && styles.artworkCropLetterbox,
+                      ]}
                     />
                   </View>
-                  <Pressable onPress={() => onSetVolume(1)} hitSlop={10}>
-                    <Ionicons
-                      name="volume-high"
-                      size={17}
-                      color={glassTheme.text.muted}
+                )}
+
+                <View style={styles.wideControlsWrap}>
+                  {renderControlsCluster()}
+                </View>
+              </View>
+
+              {/* RIGHT PANE: Permanent Queue / Playlist + Devices Switcher */}
+              <View style={styles.splitRightPane}>
+                <View style={styles.sidePanelHeader}>
+                  <View style={styles.sideTabsGroup}>
+                    <Pressable
+                      onPress={() => setSideTab('queue')}
+                      style={[
+                        styles.sideTabBtn,
+                        sideTab === 'queue' && styles.sideTabBtnActive,
+                      ]}
+                    >
+                      <Ionicons
+                        name="list"
+                        size={16}
+                        color={
+                          sideTab === 'queue'
+                            ? accentColor
+                            : glassTheme.text.secondary
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.sideTabText,
+                          sideTab === 'queue' && { color: accentColor },
+                        ]}
+                      >
+                        {queueMode === 'playlist'
+                          ? `Playlist (${displayQueue.length})`
+                          : `Danh sách (${displayQueue.length})`}
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() => setSideTab('devices')}
+                      style={[
+                        styles.sideTabBtn,
+                        sideTab === 'devices' && styles.sideTabBtnActive,
+                      ]}
+                    >
+                      <Ionicons
+                        name="hardware-chip-outline"
+                        size={15}
+                        color={
+                          sideTab === 'devices'
+                            ? accentColor
+                            : glassTheme.text.secondary
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.sideTabText,
+                          sideTab === 'devices' && { color: accentColor },
+                        ]}
+                      >
+                        Thiết bị ({Math.max(1, connectedDevices.length)})
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {sideTab === 'queue' && renderAutoplayChip()}
+                </View>
+
+                <View style={styles.sidePanelBody}>
+                  {sideTab === 'queue' ? (
+                    renderQueueList()
+                  ) : (
+                    <ConnectDeviceList
+                      devices={connectedDevices}
+                      selfDeviceId={selfDeviceId}
+                      roomCode={roomCode}
+                      wsRttMs={wsRttMs}
+                      onSelectDevice={(targetId) => {
+                        onSelectOutputDevice(targetId);
+                        setSideTab('queue');
+                      }}
+                      onOpenPairingSettings={onOpenRemoteHub}
                     />
-                  </Pressable>
+                  )}
                 </View>
               </View>
             </View>
+          ) : (
+            /* ================================================================ */
+            /* PORTRAIT MOBILE SINGLE-COLUMN LAYOUT                             */
+            /* ================================================================ */
+            <>
+              {subView === 'devices' && (
+                <View style={styles.subSheetContainer}>
+                  <ConnectDeviceList
+                    devices={connectedDevices}
+                    selfDeviceId={selfDeviceId}
+                    roomCode={roomCode}
+                    wsRttMs={wsRttMs}
+                    onSelectDevice={(targetId) => {
+                      onSelectOutputDevice(targetId);
+                      setSubView('player');
+                    }}
+                    onOpenPairingSettings={onOpenRemoteHub}
+                  />
+                </View>
+              )}
+
+              {subView === 'queue' && (
+                <View style={styles.subSheetContainer}>{renderQueueList()}</View>
+              )}
+
+              {subView === 'player' && (
+                <View style={styles.stage}>
+                  <View
+                    style={[
+                      styles.artworkFrame,
+                      { width: artworkSize, height: artworkSize },
+                    ]}
+                  >
+                    <Image
+                      source={{ uri: track.thumbnailUrl }}
+                      resizeMode="cover"
+                      style={[
+                        styles.artwork,
+                        cropLetterbox && styles.artworkCropLetterbox,
+                      ]}
+                    />
+                  </View>
+
+                  {renderControlsCluster()}
+                </View>
+              )}
+
+              {/* Portrait Footer Bar: Active Speaker (Left) & Song Queue (Right) */}
+              <View style={styles.footerBar}>
+                <Pressable
+                  onPress={() =>
+                    setSubView((prev) => (prev === 'devices' ? 'player' : 'devices'))
+                  }
+                  hitSlop={10}
+                  style={[
+                    styles.footerPill,
+                    subView === 'devices' && styles.footerPillActive,
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      deviceRole === 'remote'
+                        ? 'tv-outline'
+                        : 'volume-medium-outline'
+                    }
+                    size={16}
+                    color={accentColor}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.footerSpeakerText, { color: accentColor }]}
+                  >
+                    {activeSpeakerLabel}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    setSubView((prev) => (prev === 'queue' ? 'player' : 'queue'))
+                  }
+                  hitSlop={10}
+                  style={[
+                    styles.footerPill,
+                    subView === 'queue' && styles.footerPillActive,
+                  ]}
+                >
+                  <Ionicons
+                    name="list"
+                    size={18}
+                    color={
+                      subView === 'queue' ? accentColor : glassTheme.text.secondary
+                    }
+                  />
+                  <Text
+                    style={[
+                      styles.footerQueueText,
+                      subView === 'queue' && { color: accentColor },
+                    ]}
+                  >
+                    Danh sách ({displayQueue.length})
+                  </Text>
+                </Pressable>
+              </View>
+            </>
           )}
-
-          {/* Clean 2-Item Footer Bar: Active Speaker (Left) & Song Queue (Right) */}
-          <View style={styles.footerBar}>
-            <Pressable
-              onPress={() =>
-                setSubView((prev) => (prev === 'devices' ? 'player' : 'devices'))
-              }
-              hitSlop={10}
-              style={[
-                styles.footerPill,
-                subView === 'devices' && styles.footerPillActive,
-              ]}
-            >
-              <Ionicons
-                name={deviceRole === 'remote' ? 'tv-outline' : 'volume-medium-outline'}
-                size={16}
-                color={accentColor}
-              />
-              <Text
-                numberOfLines={1}
-                style={[styles.footerSpeakerText, { color: accentColor }]}
-              >
-                {activeSpeakerLabel}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() =>
-                setSubView((prev) => (prev === 'queue' ? 'player' : 'queue'))
-              }
-              hitSlop={10}
-              style={[
-                styles.footerPill,
-                subView === 'queue' && styles.footerPillActive,
-              ]}
-            >
-              <Ionicons
-                name="list"
-                size={18}
-                color={subView === 'queue' ? accentColor : glassTheme.text.secondary}
-              />
-              <Text
-                style={[
-                  styles.footerQueueText,
-                  subView === 'queue' && { color: accentColor },
-                ]}
-              >
-                Danh sách ({displayQueue.length})
-              </Text>
-            </Pressable>
-          </View>
         </View>
       </View>
     </Modal>
@@ -737,10 +1012,8 @@ const styles = StyleSheet.create({
   },
   container: {
     flex: 1,
-    maxWidth: 440,
     width: '100%',
     alignSelf: 'center',
-    paddingHorizontal: 24,
   },
   grabberPill: {
     width: 36,
@@ -755,7 +1028,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     height: 40,
-    marginBottom: 6,
+    marginBottom: 8,
   },
   headerIconBtn: {
     width: 38,
@@ -774,6 +1047,22 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
   },
+  headerSpeakerChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: glassTheme.glass.border,
+    backgroundColor: 'rgba(255,255,255,0.05)',
+    maxWidth: 260,
+  },
+  headerSpeakerText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
   autoplayChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -789,6 +1078,91 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
+  /* Split 2-column layout styles */
+  splitBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 28,
+    marginTop: 2,
+  },
+  splitLeftPane: {
+    flex: 1.06,
+    justifyContent: 'center',
+    gap: 20,
+  },
+  wideControlsWrap: {
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  compactMediaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  compactTitleCol: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+  compactTrackTitle: {
+    color: glassTheme.text.primary,
+    fontSize: 17.5,
+    fontWeight: '800',
+    lineHeight: 23,
+    letterSpacing: -0.2,
+  },
+  splitRightPane: {
+    flex: 0.98,
+    maxWidth: 480,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.09)',
+    backgroundColor: 'rgba(12, 17, 29, 0.62)',
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 6,
+    overflow: 'hidden',
+  },
+  sidePanelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingBottom: 10,
+    marginBottom: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255, 255, 255, 0.07)',
+  },
+  sideTabsGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 1,
+  },
+  sideTabBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  sideTabBtnActive: {
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  sideTabText: {
+    color: glassTheme.text.secondary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  sidePanelBody: {
+    flex: 1,
+  },
+  /* Portrait sub-sheets & stage */
   subSheetContainer: {
     flex: 1,
     marginTop: 6,
@@ -819,6 +1193,9 @@ const styles = StyleSheet.create({
   },
   controlsCluster: {
     gap: 14,
+  },
+  controlsClusterCompact: {
+    gap: 8,
   },
   titleRow: {
     flexDirection: 'row',
@@ -884,6 +1261,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     marginVertical: 2,
   },
+  transportRowWide: {
+    paddingHorizontal: 10,
+  },
   sideControl: {
     width: 40,
     height: 40,
@@ -902,6 +1282,11 @@ const styles = StyleSheet.create({
     borderRadius: 32,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  mainPlayBtnCompact: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
   },
   repeatOneTag: {
     position: 'absolute',

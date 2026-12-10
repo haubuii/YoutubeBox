@@ -12,6 +12,7 @@ import {
 import { storageService } from './storageService';
 
 const DEFAULT_SERVER_PORT = 3001;
+export const CLOUD_SERVER_URL = 'https://ytb.impluto.cv';
 let cachedBaseUrl: string | null = null;
 let serverSupportsM4aRoute = false;
 let serverSupportsRemoteMirror = false;
@@ -20,10 +21,19 @@ function sanitizeUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
-export function httpToWsUrl(httpBaseUrl: string): string {
+export function httpToWsUrl(
+  httpBaseUrl: string,
+  sessionId?: string,
+  roomCode?: string,
+  isGuestJoin?: boolean
+): string {
   const clean = sanitizeUrl(httpBaseUrl);
-  // Always connect WebSocket directly to the standalone/auto-booted WS hub port (3001)
-  // unless the user entered a custom wss:// / https:// tunnel domain
+  const params = new URLSearchParams();
+  if (sessionId) params.set('sessionId', sessionId);
+  if (roomCode && roomCode !== '------') params.set('roomCode', roomCode);
+  if (isGuestJoin) params.set('guest', '1');
+  const qs = params.toString() ? `?${params.toString()}` : '';
+
   try {
     const parsed = new URL(clean);
     const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -32,16 +42,16 @@ export function httpToWsUrl(httpBaseUrl: string): string {
         ? String(DEFAULT_SERVER_PORT)
         : parsed.port;
     const hostWithPort = port ? `${parsed.hostname}:${port}` : parsed.hostname;
-    return `${wsProtocol}//${hostWithPort}/ws`;
+    return `${wsProtocol}//${hostWithPort}/ws${qs}`;
   } catch {
-    return `ws://localhost:${DEFAULT_SERVER_PORT}/ws`;
+    return `wss://ytb.impluto.cv/ws${qs}`;
   }
 }
 
 function buildCandidateUrls(customUrl: string | null): string[] {
   const list: string[] = [];
 
-  if (customUrl) {
+  if (customUrl && customUrl !== 'local') {
     list.push(sanitizeUrl(customUrl));
   }
 
@@ -51,12 +61,24 @@ function buildCandidateUrls(customUrl: string | null): string[] {
   }
 
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
-    const host = window.location.hostname || 'localhost';
-    list.push(`http://${host}:${DEFAULT_SERVER_PORT}`);
-    if (window.location.origin) {
-      list.push(sanitizeUrl(window.location.origin));
+    const { protocol, hostname, port, origin } = window.location;
+    const isMetroDev = port === '8081' || port === '19006';
+
+    if (origin && !isMetroDev) {
+      // Production domain (e.g. https://ytb.impluto.cv) -> same-origin Worker API & WSS!
+      list.push(sanitizeUrl(origin));
+    } else if (protocol === 'http:') {
+      if (customUrl !== 'local') {
+        list.push(CLOUD_SERVER_URL);
+      }
+      list.push(`http://${hostname || 'localhost'}:${DEFAULT_SERVER_PORT}`);
     }
+    list.push(CLOUD_SERVER_URL);
   } else {
+    // Native iOS / Android: Connect to Cloud Domain https://ytb.impluto.cv first so Phone & Web PC pair anywhere!
+    if (customUrl !== 'local') {
+      list.push(CLOUD_SERVER_URL);
+    }
     const hostUri =
       Constants.expoConfig?.hostUri ??
       (Constants as unknown as { manifest2?: { extra?: { expoGo?: { debuggerHost?: string } } } })
@@ -65,12 +87,14 @@ function buildCandidateUrls(customUrl: string | null): string[] {
     const lanIp = hostUri.split(':')[0];
     if (lanIp) {
       list.push(`http://${lanIp}:${DEFAULT_SERVER_PORT}`);
-      list.push(hostUri.includes(':') ? `http://${hostUri}` : `http://${lanIp}:8081`);
     }
+    list.push(CLOUD_SERVER_URL);
   }
 
-  list.push(`http://localhost:${DEFAULT_SERVER_PORT}`);
-  list.push(`http://127.0.0.1:${DEFAULT_SERVER_PORT}`);
+  if (Platform.OS !== 'web' || (typeof window !== 'undefined' && window.location.protocol === 'http:')) {
+    list.push(`http://localhost:${DEFAULT_SERVER_PORT}`);
+    list.push(`http://127.0.0.1:${DEFAULT_SERVER_PORT}`);
+  }
 
   return Array.from(new Set(list));
 }
@@ -80,10 +104,19 @@ async function fetchJsonWithTimeout<T>(
   init: RequestInit = {},
   timeoutMs: number = 22000
 ): Promise<T> {
+  const sessionId = await storageService.getOrCreateAuthSessionId();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
+    const mergedHeaders: Record<string, string> = {
+      'X-YB-Session': sessionId,
+      ...((init.headers as Record<string, string>) || {}),
+    };
+    const res = await fetch(url, {
+      ...init,
+      headers: mergedHeaders,
+      signal: controller.signal,
+    });
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { error?: string; details?: string };
       throw new Error(body.error || body.details || `HTTP ${res.status}`);
@@ -109,11 +142,7 @@ export const apiService = {
           status?: string;
           version?: string;
           remoteMirror?: boolean;
-        }>(
-          `${candidate}/api/health`,
-          { method: 'GET' },
-          2200
-        );
+        }>(`${candidate}/api/health`, { method: 'GET' }, 2200);
         if (data.status === 'ok') {
           cachedBaseUrl = candidate;
           serverSupportsM4aRoute = Boolean(data.version);
@@ -138,7 +167,8 @@ export const apiService = {
 
   async checkHealth(forceProbe: boolean = false): Promise<ServerHealthStatus> {
     const baseUrl = await this.resolveBaseUrl(forceProbe);
-    const wsUrl = httpToWsUrl(baseUrl);
+    const sessionId = await storageService.getOrCreateAuthSessionId();
+    const wsUrl = httpToWsUrl(baseUrl, sessionId);
     const started = Date.now();
     try {
       const data = await fetchJsonWithTimeout<{
@@ -146,6 +176,7 @@ export const apiService = {
         engine?: string;
         version?: string;
         remoteMirror?: boolean;
+        lanUrls?: string[];
       }>(`${baseUrl}/api/health`, { method: 'GET' }, 3500);
       serverSupportsM4aRoute = Boolean(data.version);
       serverSupportsRemoteMirror = Boolean(data.remoteMirror);
@@ -155,6 +186,7 @@ export const apiService = {
         wsUrl,
         engine: data.engine ?? null,
         latencyMs: Date.now() - started,
+        lanUrls: Array.isArray(data.lanUrls) ? data.lanUrls : [],
       };
     } catch {
       return {
@@ -163,6 +195,7 @@ export const apiService = {
         wsUrl,
         engine: null,
         latencyMs: null,
+        lanUrls: [],
       };
     }
   },
@@ -264,7 +297,6 @@ export const apiService = {
 
   getLockScreenArtworkUrl(track: Track): string {
     if (/^[a-zA-Z0-9_-]{11}$/.test(track.id)) {
-      // Pure baseline JPEG guaranteed compatible with iOS UIImage / Dynamic Island MPNowPlayingInfoCenter
       return `https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`;
     }
     return track.thumbnailUrl;
@@ -307,7 +339,7 @@ export const apiService = {
       return await fetchJsonWithTimeout<YoutubeAuthStatus>(
         `${baseUrl}/api/auth/youtube/status`,
         { method: 'GET' },
-        5000
+        6000
       );
     } catch {
       return {

@@ -9,7 +9,7 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import {
   SafeAreaProvider,
   useSafeAreaInsets,
@@ -30,13 +30,14 @@ import { LibraryScreen } from './src/screens/LibraryScreen';
 import { RemoteHubScreen } from './src/screens/RemoteHubScreen';
 
 function YoutubeBoxShell() {
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const isDesktop = width >= 820;
+  const isLandscape = width > height;
 
   const mobileTopSafe = isDesktop
     ? 0
-    : Math.max(insets.top, Platform.OS === 'ios' ? 56 : 16);
+    : Math.max(insets.top, Platform.OS === 'ios' && !isLandscape ? 56 : 12);
 
   const [activeTab, setActiveTab] = useState<AppTab>('discover');
   const [isFullPlayerOpen, setIsFullPlayerOpen] = useState<boolean>(false);
@@ -51,9 +52,12 @@ function YoutubeBoxShell() {
 
   const library = useLibrary(handleLocalLibraryMutation);
 
-  const engine = usePlayerEngine((incomingLib, pushBackIfEmpty) => {
-    library.applySyncedLibrary(incomingLib, pushBackIfEmpty);
-  });
+  const engine = usePlayerEngine(
+    (incomingLib, pushBackIfEmpty) => {
+      library.applySyncedLibrary(incomingLib, pushBackIfEmpty);
+    },
+    library.upsertJoinedRoom
+  );
 
   broadcastBridgeRef.current = engine.broadcastLibrary;
 
@@ -67,7 +71,19 @@ function YoutubeBoxShell() {
       <View
         style={[
           styles.shell,
-          isDesktop ? styles.shellDesktop : { paddingTop: mobileTopSafe },
+          isDesktop
+            ? [
+                styles.shellDesktop,
+                {
+                  paddingLeft: insets.left,
+                  paddingRight: insets.right,
+                },
+              ]
+            : {
+                paddingTop: mobileTopSafe,
+                paddingLeft: insets.left,
+                paddingRight: insets.right,
+              },
         ]}
       >
         {isDesktop && (
@@ -75,7 +91,7 @@ function YoutubeBoxShell() {
             isDesktop={isDesktop}
             activeTab={activeTab}
             deviceRole={engine.deviceRole}
-            roomCode={engine.roomCode}
+            roomCode={engine.displayRoomPin}
             connectedCount={engine.connectedDevices.length}
             wsStatus={engine.wsStatus}
             wsRttMs={engine.wsRttMs}
@@ -161,11 +177,12 @@ function YoutubeBoxShell() {
 
             {activeTab === 'remote' && (
               <RemoteHubScreen
-                roomCode={engine.roomCode}
+                roomCode={engine.displayRoomPin}
                 deviceIdentity={engine.deviceIdentity}
                 deviceRole={engine.deviceRole}
                 connectedDevices={engine.connectedDevices}
-                activeLanRooms={engine.activeLanRooms}
+                joinedRooms={library.joinedRooms}
+                ownAccountPin={engine.youtubeAuth.account?.guestPin ?? null}
                 wsStatus={engine.wsStatus}
                 wsRttMs={engine.wsRttMs}
                 serverHealth={engine.serverHealth}
@@ -178,6 +195,15 @@ function YoutubeBoxShell() {
                 isShuffle={engine.isShuffle}
                 onSelectOutputDevice={engine.selectOutputDevice}
                 onJoinRoom={engine.joinRoom}
+                onRemoveJoinedRoom={(pin) => {
+                  library.removeJoinedRoom(pin);
+                  if (
+                    engine.displayRoomPin.replace(/\D/g, '') === pin &&
+                    (engine.isGuestSession || !engine.isPersonalRoom)
+                  ) {
+                    engine.leaveGuestRoom();
+                  }
+                }}
                 onRegenerateRoom={engine.regenerateRoom}
                 onRenameDevice={engine.renameDevice}
                 onRefreshDiscovery={engine.refreshDiscovery}
@@ -189,6 +215,11 @@ function YoutubeBoxShell() {
                 onSetVolume={engine.setVolume}
                 onToggleShuffle={engine.toggleShuffle}
                 onCycleRepeat={engine.cycleRepeatMode}
+                isPersonalRoom={engine.isPersonalRoom}
+                isGuestSession={engine.isGuestSession}
+                hostAccountName={engine.hostAccountName}
+                accountName={engine.youtubeAuth.account?.name ?? null}
+                onLeaveGuestRoom={engine.leaveGuestRoom}
               />
             )}
           </View>
@@ -214,7 +245,7 @@ function YoutubeBoxShell() {
               isDesktop={isDesktop}
               activeTab={activeTab}
               deviceRole={engine.deviceRole}
-              roomCode={engine.roomCode}
+              roomCode={engine.displayRoomPin}
               connectedCount={engine.connectedDevices.length}
               wsStatus={engine.wsStatus}
               wsRttMs={engine.wsRttMs}
@@ -246,7 +277,7 @@ function YoutubeBoxShell() {
         selfDeviceId={engine.deviceIdentity.deviceId}
         activeSpeakerLabel={engine.activeSpeakerLabel}
         connectedDevices={engine.connectedDevices}
-        roomCode={engine.roomCode}
+        roomCode={engine.displayRoomPin}
         wsRttMs={engine.wsRttMs}
         safeInsets={insets}
         onClose={() => setIsFullPlayerOpen(false)}

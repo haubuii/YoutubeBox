@@ -1,9 +1,13 @@
 /**
- * YoutubeBox Zero-DB & Ultra-Fast Server (Express REST + Native WebSocket Hub)
- * - Port 3001 (0.0.0.0 for LAN Phone <-> PC discovery)
- * - Zero Supabase / Zero PostgreSQL / Zero Google API Key
+ * YoutubeBox Zero-DB & Ultra-Fast Multi-User Server (Express REST + Native WebSocket Hub)
+ * - Multi-User Isolated Google Account Sessions (`X-YB-Session`) & Auto-Paired Personal Rooms
+ * - Guest Jam 6-digit Room Invites + Same-Router LAN Discovery
+ * - Single-port Production Web Static Serving (`dist/`) + Dynamic LAN IP / `.local` Discovery
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const http = require('http');
 const express = require('express');
 const cors = require('cors');
@@ -17,8 +21,13 @@ const {
   getEngineStats,
 } = require('./youtubeEngine');
 const { getLibrary, saveLibrary, sanitizeRoomCode } = require('./libraryStore');
-const { attachWebSocketHub, getActiveRoomsSummary } = require('./wsHub');
 const {
+  extractRequestIp,
+  attachWebSocketHub,
+  getActiveRoomsSummary,
+} = require('./wsHub');
+const {
+  sanitizeSessionId,
   getAuthStatus,
   startGoogleDeviceSignIn,
   signOutGoogleAccount,
@@ -29,6 +38,35 @@ const {
 } = require('./youtubeAccountService');
 
 const DEFAULT_PORT = Number(process.env.PORT) || 3001;
+const WEB_DIST_DIR = path.resolve(__dirname, '..', 'dist');
+
+function extractSessionId(req) {
+  const headerVal = req.headers['x-yb-session'];
+  if (typeof headerVal === 'string' && headerVal.trim()) {
+    return sanitizeSessionId(headerVal);
+  }
+  if (typeof req.query?.sessionId === 'string' && req.query.sessionId.trim()) {
+    return sanitizeSessionId(req.query.sessionId);
+  }
+  return sanitizeSessionId('');
+}
+
+function getDynamicLanEndpoints(port = DEFAULT_PORT) {
+  const urls = [];
+  const hostname = os.hostname();
+  if (hostname) {
+    urls.push(`http://${hostname.toLowerCase()}.local:${port}`);
+  }
+  const nets = os.networkInterfaces();
+  for (const list of Object.values(nets)) {
+    for (const iface of list || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        urls.push(`http://${iface.address}:${port}`);
+      }
+    }
+  }
+  return urls;
+}
 
 function createApp() {
   const app = express();
@@ -37,140 +75,136 @@ function createApp() {
     cors({
       origin: '*',
       methods: ['GET', 'POST', 'PUT', 'HEAD', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Range'],
+      allowedHeaders: ['Content-Type', 'Range', 'X-YB-Session'],
       exposedHeaders: ['Content-Range', 'Content-Length', 'Accept-Ranges', 'Content-Type'],
     })
   );
   app.use(express.json({ limit: '1mb' }));
 
-  // 1. Health & Engine Telemetry
-  app.get('/api/health', (_req, res) => {
+  // 1. Health & Engine Telemetry (includes dynamic LAN & mDNS `.local` URLs)
+  app.get('/api/health', (req, res) => {
+    const clientIp = extractRequestIp(req);
     res.json({
       status: 'ok',
-      version: '2.3.0',
+      version: '3.0.0',
+      multiUser: true,
       remoteMirror: true,
       architecture: 'zero-db-ultrafast',
       engine: 'innertube+youtubei.js+ytdlp-fallback',
       wsPath: '/ws',
-      activeRooms: getActiveRoomsSummary().length,
+      lanUrls: getDynamicLanEndpoints(DEFAULT_PORT),
+      activeRooms: getActiveRoomsSummary(clientIp).length,
       ...getEngineStats(),
     });
   });
 
-  // 2. Active LAN Pairing Rooms (for 1-tap connect from Phone to PC)
-  app.get('/api/rooms', (_req, res) => {
-    res.json({ rooms: getActiveRoomsSummary() });
+  // 2. Active LAN Pairing Rooms (Scoped to same LAN / Router WAN IP for privacy)
+  app.get('/api/rooms', (req, res) => {
+    const clientIp = extractRequestIp(req);
+    res.json({ rooms: getActiveRoomsSummary(clientIp) });
   });
 
   // 3. Ultra-Fast Search (~120ms InnerTube)
   app.get('/api/search', async (req, res) => {
-    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const query = String(req.query.q || '').trim();
     const limit = Math.min(30, Math.max(1, parseInt(String(req.query.limit || '18'), 10) || 18));
 
     if (!query) {
-      return res.status(400).json({ error: 'Query parameter "q" is required' });
+      return res.json({ tracks: [], source: 'empty', elapsedMs: 0, cached: true });
     }
 
-    const startedAt = Date.now();
+    const started = Date.now();
     try {
       const result = await searchTracks(query, limit);
-      return res.json({
+      res.json({
         tracks: result.tracks,
         source: result.source,
         cached: result.cached,
-        elapsedMs: Date.now() - startedAt,
+        elapsedMs: Date.now() - started,
       });
     } catch (err) {
-      return res.status(500).json({
-        error: 'Search failed',
-        details: err.message,
-      });
+      res.status(500).json({ error: 'Search failed', details: err.message });
     }
   });
 
-  // 4. Single Track Metadata
+  // 4. Single Track Metadata Lookup
   app.get('/api/track/:videoId', async (req, res) => {
     const videoId = String(req.params.videoId || '').trim();
     if (!VIDEO_ID_REGEX.test(videoId)) {
-      return res.status(400).json({ error: 'Invalid 11-character videoId' });
+      return res.status(400).json({ error: 'Invalid 11-character YouTube videoId' });
     }
 
     try {
       const track = await getTrackMetadata(videoId);
       if (!track) {
-        return res.status(404).json({ error: 'Track unavailable' });
+        return res.status(404).json({ error: 'Track not found' });
       }
-      return res.json({ track });
+      res.json({ track });
     } catch (err) {
-      return res.status(500).json({ error: 'Metadata lookup failed', details: err.message });
+      res.status(500).json({ error: 'Track lookup failed', details: err.message });
     }
   });
 
-  // 5. Public YouTube Playlist Import (~150ms InnerTube Browse)
+  // 5. YouTube Playlist Fast Importer
   app.post('/api/playlist/import', async (req, res) => {
-    const rawUrl = req.body?.playlistUrl || req.body?.url || '';
-    const startedAt = Date.now();
+    const playlistUrl = String(req.body?.playlistUrl || req.body?.url || '').trim();
+    if (!playlistUrl) {
+      return res.status(400).json({ error: 'Missing playlistUrl' });
+    }
+
+    const started = Date.now();
     try {
-      const imported = await importPlaylist(rawUrl);
-      return res.json({
-        ...imported,
-        elapsedMs: Date.now() - startedAt,
+      const result = await importPlaylist(playlistUrl);
+      res.json({
+        ...result,
+        elapsedMs: Date.now() - started,
       });
     } catch (err) {
-      const status = err.message.includes('Invalid') ? 400 : 500;
-      return res.status(status).json({
-        error: err.message || 'Playlist import failed',
-      });
+      res.status(400).json({ error: err.message || 'Playlist import failed' });
     }
   });
 
-  // 6. Resolve / Pre-warm Audio Stream Info
+  // 6. Stream Warmup & Direct Metadata Check
   app.get('/api/stream', async (req, res) => {
     const videoId = String(req.query.videoId || '').trim();
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-    const isPrewarm = req.query.prewarm === '1' || req.query.prewarm === 'true';
 
     if (!VIDEO_ID_REGEX.test(videoId)) {
-      return res.status(400).json({ error: 'Invalid 11-character videoId' });
+      return res.status(400).json({ error: 'Invalid 11-character YouTube videoId' });
     }
 
-    if (isPrewarm) {
-      resolveStreamInfo(videoId, forceRefresh).catch(() => {});
-      return res.json({ status: 'prewarming', videoId });
-    }
-
-    const startedAt = Date.now();
+    const started = Date.now();
     try {
-      const info = await resolveStreamInfo(videoId, forceRefresh);
-      const baseUrl = `${req.protocol}://${req.get('host')}`;
-      return res.json({
+      const streamInfo = await resolveStreamInfo(videoId, forceRefresh);
+      res.json({
         videoId,
-        streamUrl: `${baseUrl}/api/stream/${encodeURIComponent(videoId)}.m4a`,
-        mimeType: info.mimeType,
-        source: info.source,
-        expiresAt: info.expiresAt,
-        elapsedMs: Date.now() - startedAt,
+        proxyPath: `/api/stream/${encodeURIComponent(videoId)}.m4a`,
+        mimeType: streamInfo.mimeType,
+        source: streamInfo.source,
+        cached: streamInfo.cached,
+        elapsedMs: Date.now() - started,
       });
     } catch (err) {
-      return res.status(500).json({ error: 'Stream extraction failed', details: err.message });
+      res.status(500).json({ error: 'Failed to resolve audio stream', details: err.message });
     }
   });
 
-  // 7. RFC 7233 HTTP 206 Range Audio Proxy (supports both /api/stream/:id.m4a for iOS AVURLAsset and /api/stream/proxy?videoId=:id)
+  // 7. Byte-Range Audio Stream Proxy (Fallback for restricted tracks & Mobile Safari background)
   async function handleAudioProxyRequest(req, res, videoId, forceRefresh) {
     if (!VIDEO_ID_REGEX.test(videoId)) {
-      return res.status(400).json({ error: 'Invalid 11-character videoId' });
+      return res.status(400).json({ error: 'Invalid 11-character YouTube videoId' });
     }
 
     try {
-      const info = await resolveStreamInfo(videoId, forceRefresh);
+      let info = await resolveStreamInfo(videoId, forceRefresh);
+
       pipeUpstreamAudio(
         req,
         res,
         info.directUrl,
         info.mimeType,
         info.upstreamHeaders,
-        async () => {
+        async (_statusCode) => {
           try {
             const fresh = await resolveStreamInfo(videoId, true);
             pipeUpstreamAudio(
@@ -197,20 +231,20 @@ function createApp() {
     }
   }
 
-  // 7b. Ultra-lightweight In-Memory Silent 16-bit PCM WAV Stream for iOS Dynamic Island & Lock Screen Remote Mirroring
+  // 7b. Ultra-lightweight In-Memory Silent 16-bit PCM WAV Stream for iOS Dynamic Island Remote Mirroring
   function buildWavHeader(dataByteLength, sampleRate = 8000) {
     const header = Buffer.alloc(44);
     header.write('RIFF', 0, 'ascii');
     header.writeUInt32LE(36 + dataByteLength, 4);
     header.write('WAVE', 8, 'ascii');
     header.write('fmt ', 12, 'ascii');
-    header.writeUInt32LE(16, 16); // PCM fmt chunk size
-    header.writeUInt16LE(1, 20); // AudioFormat = 1 (Linear PCM)
-    header.writeUInt16LE(1, 22); // NumChannels = 1 (Mono)
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
     header.writeUInt32LE(sampleRate, 24);
-    header.writeUInt32LE(sampleRate * 2, 28); // ByteRate = SampleRate * Channels * 2
-    header.writeUInt16LE(2, 32); // BlockAlign = 2 bytes
-    header.writeUInt16LE(16, 34); // BitsPerSample = 16-bit signed (0x0000 = pure silence)
+    header.writeUInt32LE(sampleRate * 2, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
     header.write('data', 36, 'ascii');
     header.writeUInt32LE(dataByteLength, 40);
     return header;
@@ -305,7 +339,7 @@ function createApp() {
     handleAudioProxyRequest(req, res, videoId, forceRefresh);
   });
 
-  // 8. Zero-DB Library REST Sync Endpoints (Playlists & Liked Songs per Room)
+  // 8. Zero-DB Library REST Sync Endpoints (Supports both 6-digit & Personal Account Room IDs)
   app.get('/api/library/:roomCode', (req, res) => {
     const code = sanitizeRoomCode(req.params.roomCode);
     res.json({ roomCode: code, library: getLibrary(code) });
@@ -317,37 +351,44 @@ function createApp() {
     res.json({ roomCode: code, library: saved });
   });
 
-  // 9. Google / YouTube Account OAuth2 (TV Device Code Flow: google.com/device)
-  app.get('/api/auth/youtube/status', async (_req, res) => {
+  // 9. Multi-User Isolated Google / YouTube Account OAuth2 (`X-YB-Session`)
+  app.get('/api/auth/youtube/status', async (req, res) => {
     try {
-      const status = await getAuthStatus();
+      const sessionId = extractSessionId(req);
+      const clientIp = extractRequestIp(req);
+      const status = await getAuthStatus(sessionId, clientIp);
       res.json(status);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.post('/api/auth/youtube/start', async (_req, res) => {
+  app.post('/api/auth/youtube/start', async (req, res) => {
     try {
-      const status = await startGoogleDeviceSignIn();
+      const sessionId = extractSessionId(req);
+      const clientIp = extractRequestIp(req);
+      const status = await startGoogleDeviceSignIn(sessionId, clientIp);
       res.json(status);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.post('/api/auth/youtube/logout', async (_req, res) => {
+  app.post('/api/auth/youtube/logout', async (req, res) => {
     try {
-      const status = await signOutGoogleAccount();
+      const sessionId = extractSessionId(req);
+      const status = await signOutGoogleAccount(sessionId);
       res.json(status);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.get('/api/auth/youtube/playlists', async (_req, res) => {
+  app.get('/api/auth/youtube/playlists', async (req, res) => {
     try {
-      const data = await getGoogleAccountPlaylists();
+      const sessionId = extractSessionId(req);
+      const clientIp = extractRequestIp(req);
+      const data = await getGoogleAccountPlaylists(sessionId, clientIp);
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: 'Failed to load Google playlists', details: err.message });
@@ -356,19 +397,23 @@ function createApp() {
 
   app.get('/api/auth/youtube/playlists/:browseId', async (req, res) => {
     try {
-      const data = await getGooglePlaylistTracks(req.params.browseId);
+      const sessionId = extractSessionId(req);
+      const clientIp = extractRequestIp(req);
+      const data = await getGooglePlaylistTracks(req.params.browseId, 10, sessionId, clientIp);
       res.json(data);
     } catch (err) {
       res.status(500).json({ error: 'Failed to load playlist tracks', details: err.message });
     }
   });
 
-  // 10. Personalized YouTube Recommendations & Infinite Autoplay Radio
+  // 10. Multi-User Personalized YouTube Recommendations & Infinite Autoplay Radio
   app.get('/api/recommendations', async (req, res) => {
     const seedVideoId =
       typeof req.query.seedVideoId === 'string' ? req.query.seedVideoId.trim() : null;
     try {
-      const feed = await getRecommendationsFeed(seedVideoId);
+      const sessionId = extractSessionId(req);
+      const clientIp = extractRequestIp(req);
+      const feed = await getRecommendationsFeed(seedVideoId, sessionId, clientIp);
       res.json(feed);
     } catch (err) {
       res.status(500).json({ error: 'Recommendations failed', details: err.message });
@@ -389,12 +434,21 @@ function createApp() {
     }
 
     try {
-      const radio = await getRadioUpNext(videoId, excludeIds, limit);
+      const sessionId = extractSessionId(req);
+      const radio = await getRadioUpNext(videoId, excludeIds, limit, sessionId);
       res.json(radio);
     } catch (err) {
       res.status(500).json({ error: 'Radio fetch failed', details: err.message });
     }
   });
+
+  // 11. Single-Port Production Web App Hosting (Serves `dist/` when built via `npx expo export -p web`)
+  if (fs.existsSync(path.join(WEB_DIST_DIR, 'index.html'))) {
+    app.use(express.static(WEB_DIST_DIR));
+    app.get(/^(?!\/api\/|\/ws).*/, (_req, res) => {
+      res.sendFile(path.join(WEB_DIST_DIR, 'index.html'));
+    });
+  }
 
   return app;
 }
@@ -412,7 +466,11 @@ function startServer(port = DEFAULT_PORT, silentIfInUse = false) {
   });
 
   server.listen(port, '0.0.0.0', () => {
-    console.log(`[YoutubeBox Zero-DB Server] HTTP + WebSocket listening on http://0.0.0.0:${port}`);
+    const endpoints = getDynamicLanEndpoints(port);
+    console.log(`[YoutubeBox v3 Multi-User Server] Listening on http://localhost:${port}`);
+    if (endpoints.length > 0) {
+      console.log(`[YoutubeBox LAN / Wi-Fi] ${endpoints.join('  |  ')}`);
+    }
   });
 
   return { app, server };

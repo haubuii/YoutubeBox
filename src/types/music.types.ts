@@ -4,6 +4,7 @@ export interface Track {
   artist: string;
   thumbnailUrl: string;
   durationSeconds: number;
+  addedBy?: string;
 }
 
 export interface Playlist {
@@ -14,16 +15,20 @@ export interface Playlist {
   createdAt: number;
 }
 
+export interface JoinedRoomHistoryItem {
+  roomPin: string;
+  hostName: string | null;
+  lastTrackTitle: string | null;
+  lastJoinedAt: number;
+}
+
 export interface LibraryState {
   likedTracks: Track[];
   playlists: Playlist[];
+  joinedRooms?: JoinedRoomHistoryItem[];
   updatedAt: number;
 }
 
-/**
- * - 'player': Active speaker device (plays audio locally via expo-av & executes Remote commands)
- * - 'remote': Wireless controller device (silent locally, sends <15ms WebSocket commands)
- */
 export type DeviceRole = 'player' | 'remote';
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -40,6 +45,8 @@ export interface ConnectedDevice {
   role: DeviceRole;
   platform: string;
   connectedAt: number;
+  accountName?: string | null;
+  isGuest?: boolean;
 }
 
 export interface ActiveRoomSummary {
@@ -66,9 +73,12 @@ export interface PlaybackSnapshot {
 }
 
 export interface YoutubeAccountProfile {
+  id?: string;
   name: string;
   handle: string | null;
   photoUrl: string | null;
+  personalRoomId?: string;
+  guestPin?: string;
 }
 
 export interface YoutubePendingDeviceAuth {
@@ -102,7 +112,19 @@ export interface GoogleYoutubePlaylist {
 }
 
 export type RemoteCommand =
-  | { action: 'PLAY_TRACK'; track: Track; queue?: Track[]; mode?: QueueMode }
+  | {
+      action: 'PLAY_TRACK';
+      track: Track;
+      queue?: Track[];
+      initialRadioQueue?: Track[];
+      mode?: QueueMode;
+      skipHostRadioFetch?: boolean;
+    }
+  | {
+      action: 'SYNC_RADIO_QUEUE';
+      seedTrackId: string;
+      tracks: Track[];
+    }
   | { action: 'QUEUE_ADD'; track: Track }
   | { action: 'TOGGLE_PLAY' }
   | { action: 'SEEK'; positionMs: number }
@@ -120,4 +142,5 @@ export interface ServerHealthStatus {
   wsUrl: string;
   engine: string | null;
   latencyMs: number | null;
+  lanUrls?: string[];
 }

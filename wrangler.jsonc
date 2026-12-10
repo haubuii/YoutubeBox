@@ -1,0 +1,59 @@
+{
+  // Cloudflare Workers + Static Assets + SQLite Durable Objects configuration for ytb.impluto.cv
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "youtubebox",
+  "main": "cloudflare/worker.mjs",
+  "compatibility_date": "2026-12-10",
+  "compatibility_flags": ["nodejs_compat"],
+  "routes": [
+    {
+      "pattern": "ytb.impluto.cv",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/ws*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM_HUB",
+        "class_name": "YoutubeBoxRoomDO"
+      },
+      {
+        "name": "USER_SESSION",
+        "class_name": "YoutubeBoxSessionDO"
+      },
+      {
+        "name": "REGISTRY",
+        "class_name": "YoutubeBoxRegistryDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "YoutubeBoxRoomDO",
+        "YoutubeBoxSessionDO",
+        "YoutubeBoxRegistryDO"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

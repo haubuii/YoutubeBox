@@ -7,16 +7,17 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import {
-  ActiveRoomSummary,
   ConnectedDevice,
   DeviceRole,
+  JoinedRoomHistoryItem,
   RepeatMode,
   ServerHealthStatus,
   Track,
   WsConnectionStatus,
 } from '../types/music.types';
+import { CLOUD_SERVER_URL } from '../services/apiService';
 import { DeviceIdentity } from '../services/storageService';
 import { formatMillis, formatRoomCode, glassTheme } from '../theme/glassTheme';
 import { GlassPanel } from '../components/GlassPanel';
@@ -27,7 +28,8 @@ interface RemoteHubScreenProps {
   deviceIdentity: DeviceIdentity;
   deviceRole: DeviceRole;
   connectedDevices: ConnectedDevice[];
-  activeLanRooms: ActiveRoomSummary[];
+  joinedRooms: JoinedRoomHistoryItem[];
+  ownAccountPin: string | null;
   wsStatus: WsConnectionStatus;
   wsRttMs: number | null;
   serverHealth: ServerHealthStatus | null;
@@ -40,6 +42,7 @@ interface RemoteHubScreenProps {
   isShuffle: boolean;
   onSelectOutputDevice: (targetDeviceId: string) => void;
   onJoinRoom: (code: string) => void;
+  onRemoveJoinedRoom: (roomPin: string) => void;
   onRegenerateRoom: () => void;
   onRenameDevice: (name: string) => void;
   onRefreshDiscovery: () => void;
@@ -51,6 +54,11 @@ interface RemoteHubScreenProps {
   onSetVolume: (vol: number) => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
+  isPersonalRoom: boolean;
+  isGuestSession: boolean;
+  hostAccountName: string | null;
+  accountName: string | null;
+  onLeaveGuestRoom: () => void;
 }
 
 const VOLUME_PRESETS = [0, 0.25, 0.5, 0.75, 1];
@@ -60,7 +68,8 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
   deviceIdentity,
   deviceRole,
   connectedDevices,
-  activeLanRooms,
+  joinedRooms,
+  ownAccountPin,
   wsStatus,
   wsRttMs,
   serverHealth,
@@ -73,6 +82,7 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
   isShuffle,
   onSelectOutputDevice,
   onJoinRoom,
+  onRemoveJoinedRoom,
   onRegenerateRoom,
   onRenameDevice,
   onRefreshDiscovery,
@@ -84,6 +94,11 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
   onSetVolume,
   onToggleShuffle,
   onCycleRepeat,
+  isPersonalRoom,
+  isGuestSession,
+  hostAccountName,
+  accountName,
+  onLeaveGuestRoom,
 }) => {
   const [joinInput, setJoinInput] = useState<string>('');
   const [nameInput, setNameInput] = useState<string>(deviceIdentity.deviceName);
@@ -94,7 +109,9 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
   const accentColor =
     deviceRole === 'remote' ? glassTheme.accent.cyan : glassTheme.accent.emerald;
 
-  const otherLanRooms = activeLanRooms.filter((r) => r.roomCode !== roomCode);
+  const visibleJoinedRooms = joinedRooms.filter(
+    (item) => item.roomPin !== ownAccountPin
+  );
 
   return (
     <ScrollView
@@ -114,6 +131,24 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
           <Ionicons name="refresh" size={19} color={glassTheme.text.primary} />
         </Pressable>
       </View>
+
+      {/* 0. Guest Jam Banner */}
+      {isGuestSession && (
+        <GlassPanel highlightColor="cyan" style={styles.guestBanner}>
+          <Ionicons name="people" size={20} color={glassTheme.accent.cyan} />
+          <View style={styles.guestBannerText}>
+            <Text style={styles.guestBannerTitle}>
+              Đang ở phòng của {hostAccountName || 'chủ phòng'}
+            </Text>
+            <Text style={styles.guestBannerSub}>
+              Hàng chờ dùng chung • Playlist & đề xuất vẫn là của {accountName || 'bạn'}
+            </Text>
+          </View>
+          <Pressable onPress={onLeaveGuestRoom} style={styles.leaveBtn}>
+            <Text style={styles.leaveBtnText}>Rời phòng</Text>
+          </Pressable>
+        </GlassPanel>
+      )}
 
       {/* 1. Spotify Connect Style Device Selector */}
       <ConnectDeviceList
@@ -232,36 +267,7 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
         </View>
       </GlassPanel>
 
-      {/* 3. 1-Tap LAN Active Rooms Discovery */}
-      {otherLanRooms.length > 0 && (
-        <GlassPanel style={styles.sectionCard}>
-          <Text style={styles.sectionTitle}>
-            Phòng khác trong cùng mạng ({otherLanRooms.length})
-          </Text>
-          {otherLanRooms.map((room) => (
-            <View key={room.roomCode} style={styles.lanRoomRow}>
-              <View style={styles.lanRoomInfo}>
-                <Text style={styles.lanRoomName}>
-                  {room.primaryPlayerName} • Phòng {formatRoomCode(room.roomCode)}
-                </Text>
-                <Text numberOfLines={1} style={styles.lanRoomSub}>
-                  {room.currentTrack
-                    ? `Đang mở: ${room.currentTrack.title}`
-                    : `${room.deviceCount} thiết bị đang trực tuyến`}
-                </Text>
-              </View>
-              <Pressable
-                onPress={() => onJoinRoom(room.roomCode)}
-                style={[styles.lanJoinBtn, { backgroundColor: glassTheme.accent.cyan }]}
-              >
-                <Text style={styles.lanJoinText}>Vào phòng</Text>
-              </Pressable>
-            </View>
-          ))}
-        </GlassPanel>
-      )}
-
-      {/* 4. 6-Digit Room Pairing Card */}
+      {/* 3. 6-Digit Room Pairing Card (1 Account = 1 Fixed Personal Room) */}
       <GlassPanel
         highlightColor={deviceRole === 'remote' ? 'cyan' : 'emerald'}
         style={styles.pairingCard}
@@ -290,18 +296,44 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
             </Text>
           </View>
 
-          <Pressable onPress={onRegenerateRoom} style={styles.newCodeBtn}>
-            <Ionicons name="shuffle" size={14} color={glassTheme.text.secondary} />
-            <Text style={styles.newCodeText}>Đổi mã mới</Text>
-          </Pressable>
+          {isGuestSession ? (
+            <Pressable onPress={onLeaveGuestRoom} style={styles.newCodeBtn}>
+              <Ionicons
+                name="return-up-back"
+                size={15}
+                color={glassTheme.accent.emerald}
+              />
+              <Text style={[styles.newCodeText, { color: glassTheme.accent.emerald }]}>
+                Về phòng chính
+              </Text>
+            </Pressable>
+          ) : (
+            !isPersonalRoom &&
+            !accountName && (
+              <Pressable onPress={onRegenerateRoom} style={styles.newCodeBtn}>
+                <Ionicons name="shuffle" size={14} color={glassTheme.text.secondary} />
+                <Text style={styles.newCodeText}>Đổi mã mới</Text>
+              </Pressable>
+            )
+          )}
         </View>
 
-        <Text style={styles.codeCaption}>MÃ PHÒNG GHÉP ĐÔI 6 SỐ</Text>
+        <Text style={styles.codeCaption}>
+          {isGuestSession
+            ? `ĐANG Ở PHÒNG KHÁCH (${hostAccountName || 'MÃ SỐ'})`
+            : isPersonalRoom || accountName
+            ? `PHÒNG CHÍNH CỦA ${(accountName || 'TÀI KHOẢN').toUpperCase()} • MÃ MỜI KHÁCH`
+            : 'MÃ PHÒNG GHÉP ĐÔI 6 SỐ'}
+        </Text>
         <Text style={[styles.roomDigits, { color: accentColor }]}>
           {formatRoomCode(roomCode)}
         </Text>
         <Text style={styles.codeHint}>
-          Nhập cùng mã 6 số này trên các máy tính & điện thoại để chung 1 danh sách thiết bị
+          {isGuestSession
+            ? 'Khi mở lại App hoặc Web, thiết bị sẽ tự động quay về phòng chính của tài khoản Google của bạn.'
+            : isPersonalRoom || accountName
+            ? `Mỗi tài khoản Google có duy nhất 1 phòng cố định. Mọi thiết bị đăng nhập cùng Google (${accountName || 'bạn'}) tự động vào phòng này khi mở App/Web.`
+            : 'Đăng nhập Google ở tab Khám phá để có 1 phòng cố định tự động ghép nối mọi thiết bị của bạn'}
         </Text>
 
         <View style={styles.joinRow}>
@@ -310,7 +342,7 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
             onChangeText={(t) => setJoinInput(t.replace(/\D/g, '').slice(0, 6))}
             keyboardType="number-pad"
             maxLength={6}
-            placeholder="Nhập mã 6 số phòng khác..."
+            placeholder="Nhập mã 6 số để vào phòng người khác..."
             placeholderTextColor={glassTheme.text.muted}
             style={styles.joinInput}
           />
@@ -340,11 +372,98 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
                 },
               ]}
             >
-              Ghép nối
+              Vào phòng
             </Text>
           </Pressable>
         </View>
       </GlassPanel>
+
+      {/* 4. Visited Guest Rooms History (with Rejoin & Delete buttons) */}
+      {visibleJoinedRooms.length > 0 && (
+        <GlassPanel style={styles.sectionCard}>
+          <Text style={styles.sectionTitle}>
+            Phòng đã vào bằng mã số ({visibleJoinedRooms.length})
+          </Text>
+          {visibleJoinedRooms.map((item) => {
+            const isCurrentRoom =
+              roomCode.replace(/\D/g, '') === item.roomPin &&
+              (isGuestSession || !isPersonalRoom);
+            return (
+              <View key={item.roomPin} style={styles.lanRoomRow}>
+                <View style={styles.lanRoomInfo}>
+                  <Text numberOfLines={1} style={styles.lanRoomName}>
+                    {item.hostName
+                      ? `${item.hostName} • Phòng ${formatRoomCode(item.roomPin)}`
+                      : `Phòng ${formatRoomCode(item.roomPin)}`}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.lanRoomSub,
+                      isCurrentRoom && { color: glassTheme.accent.cyan },
+                    ]}
+                  >
+                    {isCurrentRoom
+                      ? 'Đang ở trong phòng này'
+                      : item.lastTrackTitle
+                      ? `Nghe gần nhất: ${item.lastTrackTitle}`
+                      : 'Đã lưu trong lịch sử phòng đã vào'}
+                  </Text>
+                </View>
+
+                <View style={styles.historyActions}>
+                  {isCurrentRoom ? (
+                    isGuestSession && (
+                      <Pressable
+                        onPress={onLeaveGuestRoom}
+                        style={[
+                          styles.lanJoinBtn,
+                          {
+                            backgroundColor: 'rgba(255,255,255,0.08)',
+                            borderWidth: 1,
+                            borderColor: glassTheme.glass.borderStrong,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.lanJoinText,
+                            { color: glassTheme.text.primary },
+                          ]}
+                        >
+                          Rời phòng
+                        </Text>
+                      </Pressable>
+                    )
+                  ) : (
+                    <Pressable
+                      onPress={() => onJoinRoom(item.roomPin)}
+                      style={[
+                        styles.lanJoinBtn,
+                        { backgroundColor: glassTheme.accent.cyan },
+                      ]}
+                    >
+                      <Text style={styles.lanJoinText}>Vào phòng</Text>
+                    </Pressable>
+                  )}
+
+                  <Pressable
+                    onPress={() => onRemoveJoinedRoom(item.roomPin)}
+                    hitSlop={8}
+                    style={styles.deleteRoomBtn}
+                  >
+                    <Ionicons
+                      name="trash-outline"
+                      size={16}
+                      color={glassTheme.accent.rose}
+                    />
+                  </Pressable>
+                </View>
+              </View>
+            );
+          })}
+        </GlassPanel>
+      )}
 
       {/* 5. Collapsible Device Name & Server Endpoint Configuration */}
       <Pressable
@@ -384,14 +503,62 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
             </Pressable>
           </View>
 
+          {serverHealth?.lanUrls && serverHealth.lanUrls.length > 0 && (
+            <>
+              <Text style={[styles.fieldLabel, { marginTop: 12 }]}>
+                Mở trên thiết bị khác cùng Wi-Fi
+              </Text>
+              {serverHealth.lanUrls.map((u) => (
+                <Text key={u} selectable style={styles.lanUrlText}>
+                  {u}
+                </Text>
+              ))}
+            </>
+          )}
+
           <Text style={[styles.fieldLabel, { marginTop: 12 }]}>
-            Địa chỉ Server tùy chỉnh (để trống = tự nhận diện LAN)
+            Máy chủ kết nối (Mặc định: Cloud {CLOUD_SERVER_URL})
           </Text>
+          <View style={styles.serverPresetRow}>
+            <Pressable
+              onPress={() => {
+                setServerInput('');
+                onUpdateServerUrl(CLOUD_SERVER_URL);
+              }}
+              style={[
+                styles.presetChip,
+                serverHealth?.baseUrl === CLOUD_SERVER_URL && {
+                  borderColor: accentColor,
+                  backgroundColor: glassTheme.accent.emeraldSoft,
+                },
+              ]}
+            >
+              <Ionicons name="cloud-done" size={14} color={accentColor} />
+              <Text style={styles.presetChipText}>Cloud ytb.impluto.cv</Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                setServerInput('local');
+                onUpdateServerUrl('local');
+              }}
+              style={[
+                styles.presetChip,
+                serverHealth?.baseUrl !== CLOUD_SERVER_URL && {
+                  borderColor: glassTheme.accent.cyan,
+                  backgroundColor: glassTheme.accent.cyanSoft,
+                },
+              ]}
+            >
+              <Ionicons name="home" size={14} color={glassTheme.accent.cyan} />
+              <Text style={styles.presetChipText}>Local LAN (:3001)</Text>
+            </Pressable>
+          </View>
           <View style={styles.joinRow}>
             <TextInput
               value={serverInput}
               onChangeText={setServerInput}
-              placeholder="VD: http://192.168.1.10:3001"
+              placeholder={`VD: ${CLOUD_SERVER_URL} hoặc http://192.168.1.10:3001`}
               placeholderTextColor={glassTheme.text.muted}
               autoCapitalize="none"
               style={styles.joinInput}
@@ -412,6 +579,66 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
 };
 
 const styles = StyleSheet.create({
+  guestBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 12,
+    marginBottom: 12,
+  },
+  guestBannerText: {
+    flex: 1,
+  },
+  guestBannerTitle: {
+    color: glassTheme.text.primary,
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  guestBannerSub: {
+    color: glassTheme.text.secondary,
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  leaveBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  leaveBtnText: {
+    color: glassTheme.accent.rose,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  lanUrlText: {
+    color: glassTheme.accent.cyan,
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  serverPresetRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 8,
+  },
+  presetChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 11,
+    borderWidth: 1,
+    borderColor: glassTheme.glass.borderStrong,
+    backgroundColor: 'rgba(255,255,255,0.04)',
+  },
+  presetChipText: {
+    color: glassTheme.text.primary,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   screen: {
     flex: 1,
     paddingHorizontal: 16,
@@ -582,6 +809,21 @@ const styles = StyleSheet.create({
     color: glassTheme.text.inverse,
     fontSize: 12,
     fontWeight: '800',
+  },
+  historyActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  deleteRoomBtn: {
+    width: 36,
+    height: 34,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(251, 113, 133, 0.32)',
+    backgroundColor: glassTheme.accent.roseSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pairingCard: {
     padding: 16,

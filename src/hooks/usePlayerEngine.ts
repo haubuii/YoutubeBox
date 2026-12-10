@@ -12,7 +12,6 @@ import {
   setIsAudioActiveAsync,
 } from 'expo-audio';
 import {
-  ActiveRoomSummary,
   ConnectedDevice,
   DeviceRole,
   LibraryState,
@@ -26,6 +25,11 @@ import {
   YoutubeAuthStatus,
 } from '../types/music.types';
 import { apiService, httpToWsUrl } from '../services/apiService';
+import { directYoutubeClient } from '../services/directYoutubeClient';
+import {
+  isDesktopWebBrowser,
+  WebYoutubeIframeController,
+} from '../services/webYoutubeIframePlayer';
 import { DeviceIdentity, storageService } from '../services/storageService';
 
 const PLAYER_PULSE_INTERVAL_MS = 3000;
@@ -52,6 +56,78 @@ async function ensureBackgroundAudioSession(): Promise<void> {
   }
 }
 
+function registerBrowserMediaSession(
+  track: Track,
+  handlers: {
+    onPlay: () => void;
+    onPause: () => void;
+    onPrev: () => void;
+    onNext: () => void;
+    onSeek: (sec: number) => void;
+  }
+): void {
+  if (Platform.OS !== 'web' || typeof navigator === 'undefined') return;
+  const ms = (navigator as unknown as {
+    mediaSession?: {
+      metadata?: unknown;
+      setActionHandler?: (
+        action: string,
+        fn: ((details?: { seekTime?: number }) => void) | null
+      ) => void;
+    };
+  }).mediaSession;
+  if (!ms) return;
+
+  try {
+    const MediaMetadataCtor = (
+      window as unknown as {
+        MediaMetadata?: new (init: {
+          title: string;
+          artist: string;
+          album: string;
+          artwork: Array<{ src: string; sizes?: string; type?: string }>;
+        }) => unknown;
+      }
+    ).MediaMetadata;
+
+    if (MediaMetadataCtor) {
+      ms.metadata = new MediaMetadataCtor({
+        title: track.title,
+        artist: track.artist,
+        album: 'YoutubeBox',
+        artwork: [
+          {
+            src: apiService.getLockScreenArtworkUrl(track),
+            sizes: '480x360',
+            type: 'image/jpeg',
+          },
+        ],
+      });
+    }
+
+    ms.setActionHandler?.('play', () => handlers.onPlay());
+    ms.setActionHandler?.('pause', () => handlers.onPause());
+    ms.setActionHandler?.('previoustrack', () => handlers.onPrev());
+    ms.setActionHandler?.('nexttrack', () => handlers.onNext());
+    ms.setActionHandler?.('seekto', (details) => {
+      if (details && typeof details.seekTime === 'number') {
+        handlers.onSeek(details.seekTime);
+      }
+    });
+  } catch {
+    // Ignore partial browser MediaSession support
+  }
+}
+
+function prewarmNextTrack(videoId: string): void {
+  if (!videoId) return;
+  if (Platform.OS !== 'web') {
+    directYoutubeClient.prewarmOnDevice(videoId);
+  } else if (!isDesktopWebBrowser()) {
+    apiService.prewarmStream(videoId).catch(() => {});
+  }
+}
+
 export interface UsePlayerEngineResult {
   currentTrack: Track | null;
   queue: Track[];
@@ -68,12 +144,15 @@ export interface UsePlayerEngineResult {
   playerError: string | null;
 
   roomCode: string;
+  displayRoomPin: string;
+  isPersonalRoom: boolean;
+  isGuestSession: boolean;
+  hostAccountName: string | null;
   deviceIdentity: DeviceIdentity;
   deviceRole: DeviceRole;
   activeSpeakerDevice: ConnectedDevice | null;
   activeSpeakerLabel: string;
   connectedDevices: ConnectedDevice[];
-  activeLanRooms: ActiveRoomSummary[];
   wsStatus: WsConnectionStatus;
   wsRttMs: number | null;
   serverHealth: ServerHealthStatus | null;
@@ -97,6 +176,7 @@ export interface UsePlayerEngineResult {
   setDeviceRole: (role: DeviceRole) => Promise<void>;
   selectOutputDevice: (targetDeviceId: string) => Promise<void>;
   joinRoom: (code: string) => Promise<void>;
+  leaveGuestRoom: () => Promise<void>;
   regenerateRoom: () => Promise<void>;
   renameDevice: (name: string) => Promise<void>;
   refreshDiscovery: () => Promise<void>;
@@ -111,7 +191,13 @@ export function usePlayerEngine(
   onLibraryReceived?: (
     incoming: LibraryState,
     pushBackIfEmpty: (localLib: LibraryState) => void
-  ) => void
+  ) => void,
+  onRecordJoinedRoom?: (entry: {
+    roomPin: string;
+    hostName?: string | null;
+    lastTrackTitle?: string | null;
+    bumpTimestamp?: boolean;
+  }) => void
 ): UsePlayerEngineResult {
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [queue, setQueue] = useState<Track[]>([]);
@@ -128,13 +214,18 @@ export function usePlayerEngine(
   const [playerError, setPlayerError] = useState<string | null>(null);
 
   const [roomCode, setRoomCode] = useState<string>('------');
+  const [displayRoomPin, setDisplayRoomPin] = useState<string>('------');
+  const [isPersonalRoom, setIsPersonalRoom] = useState<boolean>(false);
+  const [isGuestSession, setIsGuestSession] = useState<boolean>(false);
+  const [hostAccountName, setHostAccountName] = useState<string | null>(null);
+  const [guestRoomOverride, setGuestRoomOverride] = useState<string | null>(null);
+
   const [deviceIdentity, setDeviceIdentity] = useState<DeviceIdentity>({
     deviceId: 'init',
     deviceName: 'YoutubeBox',
   });
   const [deviceRole, setDeviceRoleState] = useState<DeviceRole>('player');
   const [connectedDevices, setConnectedDevices] = useState<ConnectedDevice[]>([]);
-  const [activeLanRooms, setActiveLanRooms] = useState<ActiveRoomSummary[]>([]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('disconnected');
   const [wsRttMs, setWsRttMs] = useState<number | null>(null);
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus | null>(null);
@@ -148,9 +239,10 @@ export function usePlayerEngine(
   const [lastRemoteToast, setLastRemoteToast] = useState<string | null>(null);
   const [wsEpoch, setWsEpoch] = useState<number>(0);
 
-  // Active Speaker engine refs (AudioPlaylist on iOS/Android for Dynamic Island Next/Prev + AudioPlayer on Web)
+  // Active Speaker engine refs (Native AudioPlaylist + Desktop Web YouTube IFrame + Web AudioPlayer fallback)
   const playerRef = useRef<AudioPlayer | null>(null);
   const nativePlaylistRef = useRef<AudioPlaylist | null>(null);
+  const webYtIframeRef = useRef<WebYoutubeIframeController | null>(null);
   const statusSubRef = useRef<{ remove: () => void } | null>(null);
   const trackChangedSubRef = useRef<{ remove: () => void } | null>(null);
   const nativeLoadTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -167,6 +259,11 @@ export function usePlayerEngine(
   const mirrorLastTimeMsRef = useRef<number>(0);
   const mirrorDurationMsRef = useRef<number>(0);
   const mirrorProbedHealthRef = useRef<boolean>(false);
+
+  const authSessionIdRef = useRef<string>('');
+  const guestOverrideRef = useRef<string | null>(null);
+  const isGuestSessionRef = useRef<boolean>(false);
+  const youtubeAuthRef = useRef<YoutubeAuthStatus>(youtubeAuth);
 
   const wsRef = useRef<WebSocket | null>(null);
   const loadGenRef = useRef<number>(0);
@@ -195,6 +292,8 @@ export function usePlayerEngine(
   const roomCodeRef = useRef<string>(roomCode);
   const identityRef = useRef<DeviceIdentity>(deviceIdentity);
   const onLibraryReceivedRef = useRef(onLibraryReceived);
+  const onRecordJoinedRoomRef = useRef(onRecordJoinedRoom);
+  const manualVisitedPinRef = useRef<string | null>(null);
 
   currentTrackRef.current = currentTrack;
   queueRef.current = queue;
@@ -209,7 +308,11 @@ export function usePlayerEngine(
   deviceRoleRef.current = deviceRole;
   roomCodeRef.current = roomCode;
   identityRef.current = deviceIdentity;
+  guestOverrideRef.current = guestRoomOverride;
+  isGuestSessionRef.current = isGuestSession;
+  youtubeAuthRef.current = youtubeAuth;
   onLibraryReceivedRef.current = onLibraryReceived;
+  onRecordJoinedRoomRef.current = onRecordJoinedRoom;
 
   const activeSpeakerDevice =
     connectedDevices.find((d) => d.role === 'player') ?? null;
@@ -223,6 +326,10 @@ export function usePlayerEngine(
 
   const activeSpeakerLabelRef = useRef<string>(activeSpeakerLabel);
   activeSpeakerLabelRef.current = activeSpeakerLabel;
+
+  const getCurrentActorName = useCallback((): string => {
+    return youtubeAuthRef.current.account?.name || identityRef.current.deviceName;
+  }, []);
 
   const showRemoteToast = useCallback((message: string) => {
     setLastRemoteToast(message);
@@ -360,7 +467,7 @@ export function usePlayerEngine(
       try {
         statusSubRef.current.remove();
       } catch {
-        // Ignore listener removal errors
+        // Ignore
       }
       statusSubRef.current = null;
     }
@@ -369,9 +476,15 @@ export function usePlayerEngine(
       try {
         trackChangedSubRef.current.remove();
       } catch {
-        // Ignore listener removal errors
+        // Ignore
       }
       trackChangedSubRef.current = null;
+    }
+
+    const activeYtIframe = webYtIframeRef.current;
+    webYtIframeRef.current = null;
+    if (activeYtIframe) {
+      activeYtIframe.destroy();
     }
 
     const activePlaylist = nativePlaylistRef.current;
@@ -384,7 +497,7 @@ export function usePlayerEngine(
         }
         activePlaylist.destroy();
       } catch {
-        // Ignore already destroyed playlist
+        // Ignore
       }
     }
 
@@ -398,7 +511,7 @@ export function usePlayerEngine(
         }
         activePlayer.remove();
       } catch {
-        // Ignore already released player
+        // Ignore
       }
     }
   }, []);
@@ -422,26 +535,36 @@ export function usePlayerEngine(
       unloadLocalPlayer();
       await ensureBackgroundAudioSession();
 
+      const metaDurationMs = Math.max(0, (track.durationSeconds || 0) * 1000);
+      if (metaDurationMs > 0) {
+        setDurationMs(metaDurationMs);
+      }
+
+      const lockMetadata = {
+        title: track.title,
+        artist: track.artist,
+        albumTitle: 'YoutubeBox',
+        artworkUrl: apiService.getLockScreenArtworkUrl(track),
+      };
+
       try {
-        const streamUrl = await apiService.getStreamProxyUrl(track.id, forceRefresh);
-        if (gen !== loadGenRef.current) return;
-
-        const metaDurationMs = Math.max(0, (track.durationSeconds || 0) * 1000);
-        if (metaDurationMs > 0) {
-          setDurationMs(metaDurationMs);
-        }
-
-        const lockMetadata = {
-          title: track.title,
-          artist: track.artist,
-          albumTitle: 'YoutubeBox',
-          artworkUrl: apiService.getLockScreenArtworkUrl(track),
-        };
-
-        // 1. NATIVE (iOS Dynamic Island / Lock Screen & Android MediaSession):
-        // Use AudioPlaylist [prevSentinel, activeTrack, nextSentinel] at index 1 so MPRemoteCommandCenter
-        // enables |<< Previous Track, Play/Pause, >>| Next Track, AND the Lock Screen Scrub Bar!
+        // =========================================================================
+        // 1. NATIVE iOS / ANDROID: Direct On-Device InnerTube (0 Server Bandwidth!)
+        //    + Automatic Seamless Fallback to Server `.m4a` Proxy
+        // =========================================================================
         if (Platform.OS !== 'web') {
+          let streamUrl: string | null = null;
+          if (!forceRefresh) {
+            streamUrl = await directYoutubeClient.resolveOnDeviceAudioUrl(
+              track.id,
+              false
+            );
+          }
+          if (!streamUrl) {
+            streamUrl = await apiService.getStreamProxyUrl(track.id, forceRefresh);
+          }
+          if (gen !== loadGenRef.current) return;
+
           const canUseWavSentinel = apiService.supportsRemoteMirror();
           const prevSentinelUrl = canUseWavSentinel
             ? await apiService.getSilentMirrorWavUrl(`prev-${track.id}`, 12)
@@ -466,7 +589,6 @@ export function usePlayerEngine(
           localProgrammaticUntilRef.current = Date.now() + 950;
           playlist.skipTo(1);
 
-          // Activate AVAudioSession & periodic time observer BEFORE registering MPNowPlayingInfoCenter
           playlist.play();
           if (!shouldPlay) {
             playlist.pause();
@@ -496,7 +618,7 @@ export function usePlayerEngine(
               if (gen === loadGenRef.current && !hasLoadedSlotOne) {
                 loadLocalAudio(track, startMs, shouldPlay, true).catch(() => {});
               }
-            }, 15000);
+            }, 13000);
           }
 
           const statusSub = playlist.addListener(
@@ -511,7 +633,6 @@ export function usePlayerEngine(
                   clearTimeout(nativeLoadTimeoutRef.current);
                   nativeLoadTimeoutRef.current = null;
                 }
-                // Refresh Lock Screen metadata once AVPlayerItem is readyToPlay so duration & artwork latch
                 try {
                   playlist.updateLockScreenMetadata(lockMetadata);
                 } catch {
@@ -589,7 +710,6 @@ export function usePlayerEngine(
 
               if (currentIndex === 0) {
                 if (lastTickMs > 4000) {
-                  // Restart current song cleanly at 0:00 on slot 1
                   localProgrammaticUntilRef.current = Date.now() + 950;
                   lastTickMs = 0;
                   setPositionMs(0);
@@ -601,7 +721,7 @@ export function usePlayerEngine(
                   try {
                     playlist.updateLockScreenMetadata(lockMetadata);
                   } catch {
-                    // Ignore metadata refresh error
+                    // Ignore
                   }
                   pushPlayerSnapshot({
                     currentTrack: track,
@@ -621,7 +741,94 @@ export function usePlayerEngine(
           return;
         }
 
-        // 2. WEB BROWSER ENGINE (HTML5 Audio + MediaSession API)
+        // =========================================================================
+        // 2. DESKTOP WEB: Official YouTube IFrame Engine (0 Server Bandwidth!)
+        //    + Instant `<250ms` Auto-Fallback to `.m4a` Proxy on VEVO/150 Restrict
+        // =========================================================================
+        if (isDesktopWebBrowser() && !forceRefresh) {
+          const ytController = new WebYoutubeIframeController(
+            track.id,
+            startMs > 800 ? startMs / 1000 : 0,
+            shouldPlay,
+            volumeRef.current,
+            (status) => {
+              if (gen !== loadGenRef.current) return;
+
+              setIsBuffering(!status.isLoaded || status.isBuffering);
+              setIsPlaying(status.playing);
+              isPlayingRef.current = status.playing;
+
+              const currentMs = Math.max(0, Math.round(status.currentTime * 1000));
+              setPositionMs(currentMs);
+              positionMsRef.current = currentMs;
+
+              const reportedDurMs = Math.round(status.duration * 1000);
+              if (reportedDurMs > 0 && Number.isFinite(reportedDurMs)) {
+                setDurationMs(reportedDurMs);
+                durationMsRef.current = reportedDurMs;
+              }
+
+              if (
+                status.playing &&
+                Date.now() - lastPulseAtRef.current >= PLAYER_PULSE_INTERVAL_MS
+              ) {
+                lastPulseAtRef.current = Date.now();
+                pushPlayerSnapshot({
+                  currentTrack: track,
+                  isPlaying: true,
+                  positionMs: currentMs,
+                });
+              }
+
+              if (status.didJustFinish) {
+                onTrackEndedRef.current();
+              }
+            },
+            (_reason) => {
+              // Seamless fallback to `.m4a` proxy stream (e.g. VEVO embed error 101/150)
+              if (gen !== loadGenRef.current) return;
+              loadLocalAudio(track, positionMsRef.current || startMs, shouldPlay, true).catch(
+                () => {}
+              );
+            }
+          );
+
+          webYtIframeRef.current = ytController;
+          setIsPlaying(shouldPlay);
+          isPlayingRef.current = shouldPlay;
+
+          registerBrowserMediaSession(track, {
+            onPlay: () => {
+              ytController.play();
+              setIsPlaying(true);
+              isPlayingRef.current = true;
+              pushPlayerSnapshot({ isPlaying: true });
+            },
+            onPause: () => {
+              ytController.pause();
+              setIsPlaying(false);
+              isPlayingRef.current = false;
+              pushPlayerSnapshot({ isPlaying: false });
+            },
+            onPrev: () => onLockScreenPrevRef.current(false),
+            onNext: () => onLockScreenNextRef.current(),
+            onSeek: (sec) => {
+              const ms = Math.max(0, Math.round(sec * 1000));
+              ytController.seekTo(sec);
+              setPositionMs(ms);
+              positionMsRef.current = ms;
+              pushPlayerSnapshot({ positionMs: ms });
+            },
+          });
+          return;
+        }
+
+        // =========================================================================
+        // 3. MOBILE WEB & EMBED-RESTRICTED DESKTOP FALLBACK (`.m4a` HTML5 Audio)
+        // =========================================================================
+        const streamUrl = await apiService.getStreamProxyUrl(track.id, false);
+        if (gen !== loadGenRef.current) return;
+
         const player = createAudioPlayer(
           { uri: streamUrl },
           {
@@ -656,9 +863,17 @@ export function usePlayerEngine(
                 return;
               }
 
-              if (!forceRefresh && !retriedOnError) {
+              if (!retriedOnError) {
                 retriedOnError = true;
-                loadLocalAudio(track, startMs, shouldPlay, true).catch(() => {});
+                apiService
+                  .getStreamProxyUrl(track.id, true)
+                  .then((freshUrl) => {
+                    if (gen === loadGenRef.current && playerRef.current === player) {
+                      player.replace({ uri: freshUrl });
+                      if (shouldPlay) player.play();
+                    }
+                  })
+                  .catch(() => {});
                 return;
               }
               setIsBuffering(false);
@@ -758,7 +973,7 @@ export function usePlayerEngine(
           setQueue(refreshedQueue);
           queueRef.current = refreshedQueue;
           if (refreshedQueue[1]) {
-            apiService.prewarmStream(refreshedQueue[1].id).catch(() => {});
+            prewarmNextTrack(refreshedQueue[1].id);
           }
           pushPlayerSnapshot({
             queue: refreshedQueue,
@@ -780,7 +995,8 @@ export function usePlayerEngine(
       track: Track,
       playlistQueue?: Track[],
       modeOverride?: QueueMode,
-      recordBackStack: boolean = true
+      recordBackStack: boolean = true,
+      skipRadioFetch: boolean = false
     ) => {
       const effectiveMode: QueueMode = modeOverride
         ? modeOverride
@@ -833,9 +1049,9 @@ export function usePlayerEngine(
       if (effectiveMode === 'playlist') {
         const idx = targetQueue.findIndex((t) => t.id === track.id);
         if (idx >= 0 && idx + 1 < targetQueue.length) {
-          apiService.prewarmStream(targetQueue[idx + 1].id).catch(() => {});
+          prewarmNextTrack(targetQueue[idx + 1].id);
         }
-      } else if (isAutoplayRef.current) {
+      } else if (isAutoplayRef.current && !skipRadioFetch) {
         refreshRadioRecommendations(track);
       }
 
@@ -861,7 +1077,8 @@ export function usePlayerEngine(
     setIsPlaying(nextPlay);
     isPlayingRef.current = nextPlay;
 
-    const activePlayable = nativePlaylistRef.current ?? playerRef.current;
+    const activePlayable =
+      nativePlaylistRef.current ?? webYtIframeRef.current ?? playerRef.current;
     if (activePlayable) {
       try {
         localProgrammaticUntilRef.current = Date.now() + 850;
@@ -890,6 +1107,8 @@ export function usePlayerEngine(
 
       if (nativePlaylistRef.current) {
         await nativePlaylistRef.current.seekTo(clamped / 1000).catch(() => {});
+      } else if (webYtIframeRef.current) {
+        await webYtIframeRef.current.seekTo(clamped / 1000).catch(() => {});
       } else if (playerRef.current) {
         await playerRef.current.seekTo(clamped / 1000).catch(() => {});
       }
@@ -1044,14 +1263,17 @@ export function usePlayerEngine(
         try {
           nativePlaylistRef.current.volume = clamped;
         } catch {
-          // Ignore volume mutation errors
+          // Ignore
         }
+      }
+      if (webYtIframeRef.current) {
+        webYtIframeRef.current.setVolume(clamped);
       }
       if (playerRef.current) {
         try {
           playerRef.current.volume = clamped;
         } catch {
-          // Ignore volume mutation errors
+          // Ignore
         }
       }
       pushPlayerSnapshot({ volume: clamped });
@@ -1076,7 +1298,7 @@ export function usePlayerEngine(
           : [...manualPinnedRef.current, ...rest];
         setQueue(nextQueue);
         queueRef.current = nextQueue;
-        apiService.prewarmStream(track.id).catch(() => {});
+        prewarmNextTrack(track.id);
         pushPlayerSnapshot({ queue: nextQueue });
         return;
       }
@@ -1085,7 +1307,7 @@ export function usePlayerEngine(
       const nextQueue = exists ? queueRef.current : [...queueRef.current, track];
       setQueue(nextQueue);
       queueRef.current = nextQueue;
-      apiService.prewarmStream(track.id).catch(() => {});
+      prewarmNextTrack(track.id);
       pushPlayerSnapshot({ queue: nextQueue });
     },
     [pushPlayerSnapshot]
@@ -1112,9 +1334,7 @@ export function usePlayerEngine(
     executePrevLocal(fromSlotZero).catch(() => {});
   };
 
-  // NATIVE DYNAMIC ISLAND & LOCK SCREEN REMOTE MIRROR ENGINE:
-  // Keeps Dynamic Island & Lock Screen live with artwork, scrub bar, Play/Pause, |<<, >>|
-  // even when iPhone 15 Pro Max is acting as a Remote controlling Desktop/Web speaker!
+  // NATIVE DYNAMIC ISLAND & LOCK SCREEN REMOTE MIRROR ENGINE
   useEffect(() => {
     if (Platform.OS === 'web') return;
 
@@ -1143,7 +1363,7 @@ export function usePlayerEngine(
       try {
         mirrorPlaylistRef.current.updateLockScreenMetadata(mirrorMetadata);
       } catch {
-        // Ignore non-critical metadata refresh
+        // Ignore
       }
       return;
     }
@@ -1197,7 +1417,6 @@ export function usePlayerEngine(
       mirrorProgrammaticUntilRef.current = Date.now() + 1200;
 
       mirror.skipTo(1);
-      // Call play() once to activate AVAudioSession & register periodic/seek time observer
       mirror.play();
       if (!isPlayingRef.current) {
         mirror.pause();
@@ -1212,7 +1431,7 @@ export function usePlayerEngine(
           showSeekBackward: false,
         });
       } catch {
-        // Ignore lock screen registration failure
+        // Ignore
       }
 
       let mirrorLoadedOnce = false;
@@ -1244,7 +1463,7 @@ export function usePlayerEngine(
                 artworkUrl: apiService.getLockScreenArtworkUrl(track),
               });
             } catch {
-              // Ignore metadata update error
+              // Ignore
             }
             return;
           }
@@ -1259,7 +1478,6 @@ export function usePlayerEngine(
             return;
           }
 
-          // 1. User tapped Play or Pause on Dynamic Island / Lock Screen / AirPods while in Remote mode
           const nowPlaying = Boolean(status.playing);
           if (nowPlaying !== mirrorExpectedPlayingRef.current) {
             mirrorExpectedPlayingRef.current = nowPlaying;
@@ -1276,7 +1494,6 @@ export function usePlayerEngine(
             return;
           }
 
-          // 2. User scrubbed the Lock Screen / Dynamic Island progress bar while in Remote mode
           if (Math.abs(currentMs - prevMirrorMs) > 3200) {
             mirrorProgrammaticUntilRef.current = Date.now() + 950;
             setPositionMs(currentMs);
@@ -1300,7 +1517,6 @@ export function usePlayerEngine(
             mirrorDurationMsRef.current > 0 &&
             mirrorLastTimeMsRef.current >= mirrorDurationMsRef.current - 2000;
 
-          // Return mirror playlist back to slot 1 so consecutive Next/Prev taps keep working
           mirrorProgrammaticUntilRef.current = Date.now() + 1000;
           mirror.skipTo(1);
           if (isPlayingRef.current) {
@@ -1337,40 +1553,85 @@ export function usePlayerEngine(
 
   const playTrack = useCallback(
     async (track: Track, playlistQueue?: Track[]) => {
+      const actor = getCurrentActorName();
+      const stampedTrack: Track = { ...track, addedBy: track.addedBy || actor };
       const isPlaylist = Boolean(playlistQueue && playlistQueue.length > 0);
       const nextMode: QueueMode = isPlaylist ? 'playlist' : 'radio';
-      const initialQueue: Track[] = isPlaylist && playlistQueue ? playlistQueue : [track];
+      const stampedPlaylist =
+        isPlaylist && playlistQueue
+          ? playlistQueue.map((t) => ({ ...t, addedBy: t.addedBy || actor }))
+          : undefined;
+      const initialQueue: Track[] = stampedPlaylist ?? [stampedTrack];
 
       if (!isPlaylist) {
         manualPinnedRef.current = [];
       }
 
       if (deviceRoleRef.current === 'remote') {
-        setCurrentTrack(track);
-        currentTrackRef.current = track;
+        const guestSeedsOwnRadio =
+          !isPlaylist &&
+          isGuestSessionRef.current &&
+          youtubeAuthRef.current.loggedIn &&
+          isAutoplayRef.current;
+
+        setCurrentTrack(stampedTrack);
+        currentTrackRef.current = stampedTrack;
         setQueueMode(nextMode);
         queueModeRef.current = nextMode;
         setQueue(initialQueue);
         queueRef.current = initialQueue;
         setPositionMs(0);
         positionMsRef.current = 0;
-        const dur = Math.max(0, (track.durationSeconds || 0) * 1000);
+        const dur = Math.max(0, (stampedTrack.durationSeconds || 0) * 1000);
         setDurationMs(dur);
         durationMsRef.current = dur;
         setIsPlaying(true);
         isPlayingRef.current = true;
         remoteAnchorRef.current = { positionMs: 0, at: Date.now() };
+
         sendRemoteCommand({
           action: 'PLAY_TRACK',
-          track,
-          queue: isPlaylist ? playlistQueue : undefined,
+          track: stampedTrack,
+          queue: stampedPlaylist,
           mode: nextMode,
+          skipHostRadioFetch: guestSeedsOwnRadio,
         });
+
+        // If Guest is logged into their own Google account, seed the room's Up Next Radio
+        // from Guest's personalized session while keeping <15ms instant audio start!
+        if (guestSeedsOwnRadio) {
+          setIsRefreshingQueue(true);
+          apiService
+            .getRadioTracks(stampedTrack.id, [], 15)
+            .then((guestRadio) => {
+              if (currentTrackRef.current?.id !== stampedTrack.id) return;
+              const tagged = guestRadio.map((r) => ({
+                ...r,
+                addedBy: `Gợi ý theo ${actor}`,
+              }));
+              const merged = [
+                stampedTrack,
+                ...tagged.filter((r) => r.id !== stampedTrack.id),
+              ];
+              setQueue(merged);
+              queueRef.current = merged;
+              sendRemoteCommand({
+                action: 'SYNC_RADIO_QUEUE',
+                seedTrackId: stampedTrack.id,
+                tracks: tagged,
+              });
+            })
+            .catch(() => {})
+            .finally(() => {
+              setIsRefreshingQueue(false);
+            });
+        }
         return;
       }
-      await executePlayTrackLocal(track, playlistQueue, nextMode, true);
+
+      await executePlayTrackLocal(stampedTrack, stampedPlaylist, nextMode, true, false);
     },
-    [executePlayTrackLocal, sendRemoteCommand]
+    [executePlayTrackLocal, getCurrentActorName, sendRemoteCommand]
   );
 
   const playFromQueue = useCallback(
@@ -1399,15 +1660,19 @@ export function usePlayerEngine(
 
   const addToQueue = useCallback(
     (track: Track) => {
+      const stamped: Track = {
+        ...track,
+        addedBy: track.addedBy || getCurrentActorName(),
+      };
       if (deviceRoleRef.current === 'remote') {
-        sendRemoteCommand({ action: 'QUEUE_ADD', track });
-        showRemoteToast(`Đã thêm "${track.title}" vào hàng đợi máy phát`);
+        sendRemoteCommand({ action: 'QUEUE_ADD', track: stamped });
+        showRemoteToast(`Đã thêm "${stamped.title}" vào hàng đợi phòng`);
         return;
       }
-      executeQueueAddLocal(track);
-      showRemoteToast(`Đã thêm "${track.title}" vào danh sách chờ`);
+      executeQueueAddLocal(stamped);
+      showRemoteToast(`Đã thêm "${stamped.title}" vào danh sách chờ`);
     },
-    [executeQueueAddLocal, sendRemoteCommand, showRemoteToast]
+    [executeQueueAddLocal, getCurrentActorName, sendRemoteCommand, showRemoteToast]
   );
 
   const togglePlayPause = useCallback(async () => {
@@ -1519,30 +1784,57 @@ export function usePlayerEngine(
     );
   }, [pushPlayerSnapshot, sendRemoteCommand, showRemoteToast]);
 
+  // Initial Hydrate: Identity, Auth Session, Personal Google Room vs Guest Override
   useEffect(() => {
     let mounted = true;
     ensureBackgroundAudioSession().catch(() => {});
 
     (async () => {
-      const [identity, savedCode, savedRole, health, rooms, ytStatus] = await Promise.all([
-        storageService.getOrCreateIdentity(),
-        storageService.getOrCreateRoomCode(),
-        storageService.getDeviceRole(),
-        apiService.checkHealth(),
-        apiService.getActiveRooms(),
-        apiService.getYoutubeAuthStatus(),
-      ]);
+      const sessionId = await storageService.getOrCreateAuthSessionId();
+      authSessionIdRef.current = sessionId;
+
+      const [, identity, savedCode, savedRole, health, ytStatus] =
+        await Promise.all([
+          storageService.clearLegacyGuestOverride(),
+          storageService.getOrCreateIdentity(),
+          storageService.getOrCreateRoomCode(),
+          storageService.getDeviceRole(),
+          apiService.checkHealth(),
+          apiService.getYoutubeAuthStatus(),
+        ]);
 
       if (!mounted) return;
       setDeviceIdentity(identity);
       identityRef.current = identity;
-      setRoomCode(savedCode);
-      roomCodeRef.current = savedCode;
+      setGuestRoomOverride(null);
+      guestOverrideRef.current = null;
+      manualVisitedPinRef.current = null;
+
+      // Signed-in Google Account ALWAYS enters its single main Personal Account Room first on App / Web open!
+      let targetRoom = savedCode;
+      if (ytStatus.loggedIn && ytStatus.account?.personalRoomId) {
+        targetRoom = ytStatus.account.personalRoomId;
+        await storageService.saveRoomCode(targetRoom);
+      } else if (targetRoom.startsWith('acct_')) {
+        const freshSix = String(Math.floor(100000 + Math.random() * 900000));
+        targetRoom = await storageService.saveRoomCode(freshSix);
+      }
+
+      const initialPin =
+        (ytStatus.loggedIn && ytStatus.account?.guestPin) ||
+        (/^\d{6}$/.test(targetRoom) ? targetRoom : '------');
+
+      setRoomCode(targetRoom);
+      roomCodeRef.current = targetRoom;
+      setDisplayRoomPin(initialPin);
+      setIsPersonalRoom(targetRoom.startsWith('acct_'));
+      setIsGuestSession(false);
+      isGuestSessionRef.current = false;
       setDeviceRoleState(savedRole);
       deviceRoleRef.current = savedRole;
       setServerHealth(health);
-      setActiveLanRooms(rooms);
       setYoutubeAuth(ytStatus);
+      youtubeAuthRef.current = ytStatus;
       setWsEpoch((n) => n + 1);
     })();
 
@@ -1553,6 +1845,47 @@ export function usePlayerEngine(
       unloadLocalPlayer();
     };
   }, [unloadLocalPlayer, unloadRemoteMirrorPlayer]);
+
+  // Background poll when Google Device Code OAuth is pending (completes login even if modal was closed)
+  useEffect(() => {
+    if (youtubeAuth.status !== 'pending') return;
+    const timer = setInterval(() => {
+      apiService
+        .getYoutubeAuthStatus()
+        .then((next) => {
+          setYoutubeAuth(next);
+          youtubeAuthRef.current = next;
+          if (next.loggedIn && next.account) {
+            showRemoteToast(
+              `Đã kết nối Google: ${next.account.name} • Tự động ghép phòng thiết bị`
+            );
+          }
+        })
+        .catch(() => {});
+    }, 4500);
+    return () => clearInterval(timer);
+  }, [youtubeAuth.status, showRemoteToast]);
+
+  // Auto-switch into Personal Google Account Room whenever user signs in (unless currently in a Guest Room!)
+  useEffect(() => {
+    const personalId = youtubeAuth.loggedIn ? youtubeAuth.account?.personalRoomId : null;
+    if (
+      personalId &&
+      !guestOverrideRef.current &&
+      roomCodeRef.current !== '------' &&
+      roomCodeRef.current !== personalId
+    ) {
+      storageService.saveRoomCode(personalId).catch(() => {});
+      setRoomCode(personalId);
+      roomCodeRef.current = personalId;
+      if (youtubeAuth.account?.guestPin) {
+        setDisplayRoomPin(youtubeAuth.account.guestPin);
+      }
+      setIsPersonalRoom(true);
+      setIsGuestSession(false);
+      setWsEpoch((n) => n + 1);
+    }
+  }, [youtubeAuth]);
 
   useEffect(() => {
     if (deviceRole !== 'remote' || !isPlaying || !currentTrack) return;
@@ -1633,9 +1966,30 @@ export function usePlayerEngine(
             cmd.track,
             cmd.mode === 'playlist' ? cmd.queue : undefined,
             cmd.mode ?? (cmd.queue && cmd.queue.length > 0 ? 'playlist' : 'radio'),
-            true
+            true,
+            Boolean(cmd.skipHostRadioFetch)
           ).catch(() => {});
           break;
+        case 'SYNC_RADIO_QUEUE': {
+          if (
+            currentTrackRef.current?.id === cmd.seedTrackId &&
+            queueModeRef.current === 'radio' &&
+            Array.isArray(cmd.tracks)
+          ) {
+            const active = currentTrackRef.current;
+            const pinned = manualPinnedRef.current.filter((p) => p.id !== active.id);
+            const taken = new Set([active.id, ...pinned.map((p) => p.id)]);
+            const rest = cmd.tracks.filter((t) => !taken.has(t.id));
+            const merged = [active, ...pinned, ...rest];
+            setQueue(merged);
+            queueRef.current = merged;
+            if (merged[1]) {
+              prewarmNextTrack(merged[1].id);
+            }
+            pushPlayerSnapshot({ queue: merged, queueMode: 'radio' });
+          }
+          break;
+        }
         case 'QUEUE_ADD':
           showRemoteToast(`${fromName} thêm "${cmd.track.title}" vào chờ`);
           executeQueueAddLocal(cmd.track);
@@ -1707,9 +2061,19 @@ export function usePlayerEngine(
       if (disposed) return;
       setWsStatus('connecting');
 
-      const baseUrl = await apiService.resolveBaseUrl();
+      const [baseUrl, sessionId] = await Promise.all([
+        apiService.resolveBaseUrl(),
+        storageService.getOrCreateAuthSessionId(),
+      ]);
+      authSessionIdRef.current = sessionId;
       if (disposed) return;
-      const wsUrl = httpToWsUrl(baseUrl);
+      const isGuestVisit = Boolean(guestOverrideRef.current);
+      const wsUrl = httpToWsUrl(
+        baseUrl,
+        sessionId,
+        roomCodeRef.current,
+        isGuestVisit
+      );
 
       let sock: WebSocket;
       try {
@@ -1733,6 +2097,8 @@ export function usePlayerEngine(
           JSON.stringify({
             type: 'join_room',
             roomCode: roomCodeRef.current,
+            isGuestJoin: Boolean(guestOverrideRef.current),
+            sessionId: authSessionIdRef.current,
             deviceId: identityRef.current.deviceId,
             deviceName: identityRef.current.deviceName,
             role: deviceRoleRef.current,
@@ -1767,6 +2133,17 @@ export function usePlayerEngine(
         }
 
         if (msg.type === 'room_welcome') {
+          if (typeof msg.displayPin === 'string' && msg.displayPin) {
+            setDisplayRoomPin(msg.displayPin);
+          }
+          const guestFlag = Boolean(msg.isGuestSession) || Boolean(guestOverrideRef.current);
+          setIsPersonalRoom(Boolean(msg.isPersonalRoom));
+          setIsGuestSession(guestFlag);
+          isGuestSessionRef.current = guestFlag;
+          setHostAccountName(
+            typeof msg.hostAccountName === 'string' ? msg.hostAccountName : null
+          );
+
           if (msg.assignedRole === 'remote' && deviceRoleRef.current === 'player') {
             loadGenRef.current += 1;
             setIsBuffering(false);
@@ -1785,6 +2162,20 @@ export function usePlayerEngine(
             setConnectedDevices(msg.devices as ConnectedDevice[]);
           }
           const incomingPlayback = msg.playback as PlaybackSnapshot | undefined;
+          const visitedPin = guestOverrideRef.current || manualVisitedPinRef.current;
+          const ownPin = youtubeAuthRef.current.account?.guestPin || null;
+          if (visitedPin && visitedPin !== ownPin) {
+            const resolvedHost =
+              (typeof msg.hostAccountName === 'string' && msg.hostAccountName) ||
+              (typeof msg.activePlayerName === 'string' && msg.activePlayerName) ||
+              null;
+            onRecordJoinedRoomRef.current?.({
+              roomPin: visitedPin,
+              hostName: resolvedHost,
+              lastTrackTitle: incomingPlayback?.currentTrack?.title ?? null,
+              bumpTimestamp: false,
+            });
+          }
           if (
             incomingPlayback &&
             incomingPlayback.currentTrack &&
@@ -1796,7 +2187,8 @@ export function usePlayerEngine(
               isPlayingRef.current = false;
             }
           }
-          if (msg.library) {
+          // Only sync local library when in user's own room (never overwrite Guest's private library!)
+          if (msg.library && !guestFlag) {
             onLibraryReceivedRef.current?.(msg.library as LibraryState, (localLib) => {
               sendWsJson({ type: 'library_sync', library: localLib });
             });
@@ -1866,8 +2258,18 @@ export function usePlayerEngine(
         }
 
         if (msg.type === 'playback_synced' && msg.playback) {
+          const syncedSnap = msg.playback as PlaybackSnapshot;
           if (deviceRoleRef.current === 'remote') {
-            applyRemoteSnapshot(msg.playback as PlaybackSnapshot);
+            applyRemoteSnapshot(syncedSnap);
+          }
+          const visitedPin = guestOverrideRef.current || manualVisitedPinRef.current;
+          const ownPin = youtubeAuthRef.current.account?.guestPin || null;
+          if (visitedPin && visitedPin !== ownPin && syncedSnap.currentTrack?.title) {
+            onRecordJoinedRoomRef.current?.({
+              roomPin: visitedPin,
+              lastTrackTitle: syncedSnap.currentTrack.title,
+              bumpTimestamp: false,
+            });
           }
           return;
         }
@@ -1880,7 +2282,7 @@ export function usePlayerEngine(
           return;
         }
 
-        if (msg.type === 'library_synced' && msg.library) {
+        if (msg.type === 'library_synced' && msg.library && !isGuestSessionRef.current) {
           onLibraryReceivedRef.current?.(msg.library as LibraryState, () => {});
           return;
         }
@@ -1888,8 +2290,11 @@ export function usePlayerEngine(
         if (msg.type === 'youtube_auth_updated' && msg.auth) {
           const nextAuth = msg.auth as YoutubeAuthStatus;
           setYoutubeAuth(nextAuth);
+          youtubeAuthRef.current = nextAuth;
           if (nextAuth.loggedIn && nextAuth.account) {
-            showRemoteToast(`Đã kết nối YouTube: ${nextAuth.account.name}`);
+            showRemoteToast(
+              `Đã kết nối Google: ${nextAuth.account.name} • Tự động ghép phòng thiết bị`
+            );
           }
         }
       };
@@ -1916,7 +2321,7 @@ export function usePlayerEngine(
         try {
           wsRef.current.close();
         } catch {
-          // Ignore close errors
+          // Ignore
         }
         wsRef.current = null;
       }
@@ -2019,17 +2424,98 @@ export function usePlayerEngine(
     [sendWsJson, setDeviceRole, unloadLocalPlayer]
   );
 
-  const joinRoom = useCallback(async (rawCode: string) => {
-    const clean = await storageService.saveRoomCode(rawCode);
-    setRoomCode(clean);
-    roomCodeRef.current = clean;
+  const leaveGuestRoom = useCallback(async () => {
+    setGuestRoomOverride(null);
+    guestOverrideRef.current = null;
+    manualVisitedPinRef.current = null;
+    setIsGuestSession(false);
+    isGuestSessionRef.current = false;
+
+    const personalId = youtubeAuthRef.current.loggedIn
+      ? youtubeAuthRef.current.account?.personalRoomId
+      : null;
+
+    if (personalId) {
+      await storageService.saveRoomCode(personalId);
+      setRoomCode(personalId);
+      roomCodeRef.current = personalId;
+      setDisplayRoomPin(youtubeAuthRef.current.account?.guestPin || '------');
+      setIsPersonalRoom(true);
+      showRemoteToast(
+        `Đã quay về phòng chính của ${youtubeAuthRef.current.account?.name || 'bạn'}`
+      );
+    } else {
+      const randomSix = String(Math.floor(100000 + Math.random() * 900000));
+      const clean = await storageService.saveRoomCode(randomSix);
+      setRoomCode(clean);
+      roomCodeRef.current = clean;
+      setDisplayRoomPin(clean);
+      setIsPersonalRoom(false);
+      showRemoteToast('Đã rời phòng khách');
+    }
     setWsEpoch((n) => n + 1);
-  }, []);
+  }, [showRemoteToast]);
+
+  const joinRoom = useCallback(
+    async (rawCode: string) => {
+      const digits = rawCode.replace(/\D/g, '').slice(0, 6);
+      if (digits.length !== 6) return;
+
+      // If user entered their own Personal Account PIN, return straight to their own Personal Room!
+      if (
+        youtubeAuthRef.current.loggedIn &&
+        youtubeAuthRef.current.account?.guestPin === digits &&
+        youtubeAuthRef.current.account?.personalRoomId
+      ) {
+        await leaveGuestRoom();
+        return;
+      }
+
+      manualVisitedPinRef.current = digits;
+      onRecordJoinedRoomRef.current?.({
+        roomPin: digits,
+        bumpTimestamp: true,
+      });
+
+      if (youtubeAuthRef.current.loggedIn) {
+        // Session-only guest override: never overwrite persistent account room so reopening app/web enters main room first!
+        setGuestRoomOverride(digits);
+        guestOverrideRef.current = digits;
+        setIsGuestSession(true);
+        isGuestSessionRef.current = true;
+        setRoomCode(digits);
+        roomCodeRef.current = digits;
+        setDisplayRoomPin(digits);
+        setWsEpoch((n) => n + 1);
+        return;
+      }
+
+      const clean = await storageService.saveRoomCode(digits);
+      setRoomCode(clean);
+      roomCodeRef.current = clean;
+      setDisplayRoomPin(clean);
+      setWsEpoch((n) => n + 1);
+    },
+    [leaveGuestRoom]
+  );
 
   const regenerateRoom = useCallback(async () => {
+    if (youtubeAuthRef.current.loggedIn && guestOverrideRef.current) {
+      await leaveGuestRoom();
+      return;
+    }
+    if (youtubeAuthRef.current.loggedIn && youtubeAuthRef.current.account?.personalRoomId) {
+      showRemoteToast('Mỗi tài khoản Google có 1 phòng cố định riêng');
+      return;
+    }
+    manualVisitedPinRef.current = null;
     const randomSix = String(Math.floor(100000 + Math.random() * 900000));
-    await joinRoom(randomSix);
-  }, [joinRoom]);
+    const clean = await storageService.saveRoomCode(randomSix);
+    setRoomCode(clean);
+    roomCodeRef.current = clean;
+    setDisplayRoomPin(clean);
+    setWsEpoch((n) => n + 1);
+  }, [leaveGuestRoom, showRemoteToast]);
 
   const renameDevice = useCallback(
     async (newName: string) => {
@@ -2048,42 +2534,63 @@ export function usePlayerEngine(
   );
 
   const refreshDiscovery = useCallback(async () => {
-    const [health, rooms] = await Promise.all([
-      apiService.checkHealth(true),
-      apiService.getActiveRooms(),
-    ]);
+    const health = await apiService.checkHealth(true);
     setServerHealth(health);
-    setActiveLanRooms(rooms);
   }, []);
 
   const updateServerUrl = useCallback(async (customUrl: string | null) => {
     const health = await apiService.setCustomServerUrl(customUrl);
     setServerHealth(health);
-    const rooms = await apiService.getActiveRooms();
-    setActiveLanRooms(rooms);
     setWsEpoch((n) => n + 1);
   }, []);
 
   const startYoutubeLogin = useCallback(async (): Promise<YoutubeAuthStatus> => {
     const status = await apiService.startYoutubeDeviceLogin();
     setYoutubeAuth(status);
+    youtubeAuthRef.current = status;
     return status;
   }, []);
 
   const logoutYoutube = useCallback(async (): Promise<void> => {
     const status = await apiService.logoutYoutubeAccount();
     setYoutubeAuth(status);
-    showRemoteToast('Đã ngắt kết nối tài khoản YouTube');
+    youtubeAuthRef.current = status;
+    await storageService.clearLegacyGuestOverride();
+    setGuestRoomOverride(null);
+    guestOverrideRef.current = null;
+    manualVisitedPinRef.current = null;
+    setIsGuestSession(false);
+    isGuestSessionRef.current = false;
+
+    const freshSix = String(Math.floor(100000 + Math.random() * 900000));
+    const clean = await storageService.saveRoomCode(freshSix);
+    setRoomCode(clean);
+    roomCodeRef.current = clean;
+    setDisplayRoomPin(clean);
+    setIsPersonalRoom(false);
+    setWsEpoch((n) => n + 1);
+    showRemoteToast('Đã ngắt kết nối tài khoản Google');
   }, [showRemoteToast]);
 
   const refreshYoutubeAuth = useCallback(async (): Promise<YoutubeAuthStatus> => {
     const status = await apiService.getYoutubeAuthStatus();
     setYoutubeAuth(status);
+    youtubeAuthRef.current = status;
     return status;
   }, []);
 
   const broadcastLibrary = useCallback(
     (library: LibraryState) => {
+      if (isGuestSessionRef.current) {
+        // Save directly to user's own Personal Account Room (never overwrite Host's room!)
+        const ownPersonalRoom = youtubeAuthRef.current.loggedIn
+          ? youtubeAuthRef.current.account?.personalRoomId
+          : null;
+        if (ownPersonalRoom) {
+          apiService.pushLibraryFallback(ownPersonalRoom, library).catch(() => {});
+        }
+        return;
+      }
       const sent = sendWsJson({ type: 'library_sync', library });
       if (!sent && roomCodeRef.current !== '------') {
         apiService.pushLibraryFallback(roomCodeRef.current, library).catch(() => {});
@@ -2111,12 +2618,15 @@ export function usePlayerEngine(
     isAutoplay,
     playerError,
     roomCode,
+    displayRoomPin,
+    isPersonalRoom,
+    isGuestSession,
+    hostAccountName,
     deviceIdentity,
     deviceRole,
     activeSpeakerDevice,
     activeSpeakerLabel,
     connectedDevices,
-    activeLanRooms,
     wsStatus,
     wsRttMs,
     serverHealth,
@@ -2138,6 +2648,7 @@ export function usePlayerEngine(
     setDeviceRole,
     selectOutputDevice,
     joinRoom,
+    leaveGuestRoom,
     regenerateRoom,
     renameDevice,
     refreshDiscovery,

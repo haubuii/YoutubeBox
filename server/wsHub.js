@@ -1,16 +1,71 @@
 /**
- * Sub-15ms In-Memory WebSocket Room Hub (Zero-DB Multi-Device Sync)
- * - 6-Digit Room Code Pairing (like YouTube TV Link Code)
- * - Direct RAM relay between Player (Speaker) and Remote Controllers
- * - Supports Play/Pause, Track Pick, Queue Add, Seek, Remote Volume, Shuffle, Repeat & Library Sync
+ * Sub-15ms In-Memory WebSocket Room Hub (Zero-DB Multi-User & Spotify Connect / Jam Sync)
+ * - Auto-pairs devices signed into the SAME Google Account (`acct_<16hex>`) across Wi-Fi / 4G
+ * - Supports 6-digit Guest Jam invite PINs so friends can join a Host's speaker while keeping
+ *   their own private Google Playlists & Discover feed
+ * - Isolates OAuth push events per `sessionId` and scopes `/api/rooms` discovery by network group
  */
 
+const os = require('os');
 const { WebSocketServer, WebSocket } = require('ws');
-const { sanitizeRoomCode, getLibrary, saveLibrary } = require('./libraryStore');
+const {
+  isPersonalAccountRoom,
+  sanitizeRoomCode,
+  getLibrary,
+  saveLibrary,
+} = require('./libraryStore');
 const { cacheAndReturnTrack } = require('./youtubeEngine');
-const { onAuthStatusChanged } = require('./youtubeAccountService');
+const {
+  sanitizeSessionId,
+  getSessionAuthSnapshotSync,
+  onAuthStatusChanged,
+} = require('./youtubeAccountService');
 
-const rooms = new Map(); // roomCode -> { clients: Map<WebSocket, DeviceInfo>, playback: PlaybackSnapshot }
+const rooms = new Map(); // roomCode -> RoomObject
+const guestPinToAccountRoom = new Map(); // 6-digit guestPin -> acct_<16hex>
+
+function getLocalHostLanSubnets() {
+  const subnets = new Set(['local']);
+  const nets = os.networkInterfaces();
+  for (const list of Object.values(nets)) {
+    for (const iface of list || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        const parts = iface.address.split('.');
+        if (parts.length === 4) {
+          subnets.add(`${parts[0]}.${parts[1]}.${parts[2]}`);
+        }
+      }
+    }
+  }
+  return subnets;
+}
+
+function normalizeNetworkGroup(rawIp) {
+  const clean = String(rawIp || '')
+    .split(',')[0]
+    .trim()
+    .replace(/^::ffff:/i, '');
+  if (!clean || clean === '127.0.0.1' || clean === '::1') {
+    return 'local';
+  }
+  const parts = clean.split('.');
+  if (parts.length === 4) {
+    const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
+    if (getLocalHostLanSubnets().has(prefix)) {
+      return 'local';
+    }
+    return prefix;
+  }
+  return clean;
+}
+
+function extractRequestIp(req) {
+  const cf = req?.headers?.['cf-connecting-ip'];
+  if (typeof cf === 'string' && cf.trim()) return cf.trim();
+  const xff = req?.headers?.['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return req?.socket?.remoteAddress || '';
+}
 
 function createDefaultPlayback() {
   return {
@@ -33,6 +88,8 @@ function getOrCreateRoom(roomCode) {
   if (!rooms.has(code)) {
     rooms.set(code, {
       roomCode: code,
+      guestPin: isPersonalAccountRoom(code) ? null : code,
+      ownerName: null,
       clients: new Map(),
       playback: createDefaultPlayback(),
     });
@@ -47,6 +104,8 @@ function serializeDevices(room) {
     role: d.role,
     platform: d.platform,
     connectedAt: d.connectedAt,
+    accountName: d.accountName || null,
+    isGuest: Boolean(d.isGuest),
   }));
 }
 
@@ -74,8 +133,8 @@ function removeClientFromCurrentRoom(ws) {
   ws.__roomCode = null;
 
   if (room.clients.size === 0) {
-    // Keep room state warm for 30 minutes in case of quick reconnect, or clean up idle empty rooms
-    if (!room.playback.currentTrack) {
+    // Never delete a Personal Account Room's fixed guestPin -> accountRoom mapping (1 account = 1 permanent room)
+    if (!room.playback.currentTrack && !isPersonalAccountRoom(currentCode)) {
       rooms.delete(currentCode);
     }
     return;
@@ -98,6 +157,43 @@ function registerKnownPlaybackTracks(playback) {
   }
 }
 
+function resolveJoinTargetRoom(rawRequestedCode, clientAccount, isGuestJoin = false) {
+  const trimmed = String(rawRequestedCode || '').trim();
+  const onlyDigits = trimmed.replace(/\D/g, '');
+
+  // 0. If user is signed into a Google Account and did NOT explicitly request a Guest room visit,
+  // ALWAYS place them straight into their account's single main Personal Room first!
+  if (clientAccount?.personalRoomId && !isGuestJoin) {
+    return clientAccount.personalRoomId;
+  }
+
+  // 1. Check if 6-digit code is a Guest Jam invite PIN for a Personal Account Room
+  if (onlyDigits.length === 6 && guestPinToAccountRoom.has(onlyDigits)) {
+    const mappedAcctRoom = guestPinToAccountRoom.get(onlyDigits);
+    if (mappedAcctRoom) {
+      return mappedAcctRoom;
+    }
+  }
+
+  // 2. Check if user is joining their own Personal Google Account Room
+  if (
+    (trimmed === 'personal' || trimmed === clientAccount?.personalRoomId) &&
+    clientAccount?.personalRoomId
+  ) {
+    return clientAccount.personalRoomId;
+  }
+
+  // 3. Prevent unauthorized direct guessing of someone else's `acct_...` ID without their 6-digit guestPin
+  if (isPersonalAccountRoom(trimmed)) {
+    if (clientAccount?.personalRoomId === trimmed) {
+      return trimmed;
+    }
+    return sanitizeRoomCode('000000');
+  }
+
+  return sanitizeRoomCode(trimmed);
+}
+
 function attachWebSocketHub(httpServer) {
   const wss = new WebSocketServer({ noServer: true });
 
@@ -109,6 +205,9 @@ function attachWebSocketHub(httpServer) {
         return;
       }
       wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.__clientIp = extractRequestIp(request);
+        ws.__networkGroup = normalizeNetworkGroup(ws.__clientIp);
+        ws.__sessionId = sanitizeSessionId(parsed.searchParams.get('sessionId') || '');
         wss.emit('connection', ws, request);
       });
     } catch {
@@ -141,20 +240,52 @@ function attachWebSocketHub(httpServer) {
         return;
       }
 
-      // 2. Join / switch 6-digit Pairing Room (Enforces single-speaker invariant)
+      // 2. Join Personal Google Account Room OR 6-Digit Guest Jam Room
       if (msg.type === 'join_room') {
         removeClientFromCurrentRoom(ws);
 
-        const code = sanitizeRoomCode(msg.roomCode);
+        if (typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
+          ws.__sessionId = sanitizeSessionId(msg.sessionId);
+        }
+
+        const authSnap = getSessionAuthSnapshotSync(ws.__sessionId);
+        const clientAccount = authSnap?.loggedIn ? authSnap.account : null;
+        if (clientAccount?.guestPin && clientAccount?.personalRoomId) {
+          guestPinToAccountRoom.set(clientAccount.guestPin, clientAccount.personalRoomId);
+        }
+
+        const code = resolveJoinTargetRoom(
+          msg.roomCode,
+          clientAccount,
+          Boolean(msg.isGuestJoin)
+        );
         const room = getOrCreateRoom(code);
+
+        const isOwnerOfPersonalRoom = Boolean(
+          isPersonalAccountRoom(code) && clientAccount?.personalRoomId === code
+        );
+        const isGuestInOtherRoom = Boolean(
+          (isPersonalAccountRoom(code) && !isOwnerOfPersonalRoom) ||
+            (clientAccount?.personalRoomId && code !== clientAccount.personalRoomId)
+        );
+
+        if (isOwnerOfPersonalRoom && clientAccount) {
+          room.ownerName = clientAccount.name;
+          if (clientAccount.guestPin) {
+            room.guestPin = clientAccount.guestPin;
+            guestPinToAccountRoom.set(clientAccount.guestPin, code);
+          }
+        }
 
         const existingPlayer = Array.from(room.clients.values()).find(
           (d) => d.role === 'player'
         );
         const requestedRole = msg.role === 'remote' ? 'remote' : 'player';
-        // If room already has an active speaker, newly joining device automatically enters as Remote
+        // Guests joining a host's personal room or devices joining a room with an active speaker start as Remote
         const assignedRole =
-          requestedRole === 'player' && existingPlayer ? 'remote' : requestedRole;
+          (requestedRole === 'player' && existingPlayer) || isGuestInOtherRoom
+            ? 'remote'
+            : requestedRole;
 
         const deviceInfo = {
           deviceId: String(msg.deviceId || `dev_${Date.now()}`).slice(0, 48),
@@ -162,6 +293,9 @@ function attachWebSocketHub(httpServer) {
           role: assignedRole,
           platform: String(msg.platform || 'web').slice(0, 16),
           connectedAt: Date.now(),
+          accountName: clientAccount?.name || null,
+          isGuest: isGuestInOtherRoom,
+          networkGroup: ws.__networkGroup || 'local',
         };
 
         ws.__roomCode = code;
@@ -170,11 +304,16 @@ function attachWebSocketHub(httpServer) {
         sendJson(ws, {
           type: 'room_welcome',
           roomCode: code,
+          displayPin: room.guestPin || code,
+          isPersonalRoom: isPersonalAccountRoom(code),
+          isGuestSession: isGuestInOtherRoom,
+          hostAccountName: room.ownerName || null,
           assignedRole,
           activePlayerName: existingPlayer?.deviceName || null,
           devices: serializeDevices(room),
           playback: room.playback,
-          library: getLibrary(code),
+          // Keep Guest's private local library separate from Host's personal library!
+          library: isGuestInOtherRoom ? null : getLibrary(code),
         });
 
         broadcastToRoom(
@@ -194,8 +333,7 @@ function attachWebSocketHub(httpServer) {
       const sender = room.clients.get(ws);
       if (!sender) return;
 
-      // 3. Role switch ('player' <-> 'remote') or device rename
-      // Enforces Exclusive Single-Speaker Rule
+      // 3. Role switch ('player' <-> 'remote') or device rename (Enforces Exclusive Single-Speaker Rule)
       if (msg.type === 'update_device') {
         if (typeof msg.deviceName === 'string' && msg.deviceName.trim()) {
           sender.deviceName = msg.deviceName.trim().slice(0, 40);
@@ -225,7 +363,7 @@ function attachWebSocketHub(httpServer) {
         return;
       }
 
-      // 3b. Spotify Connect Style: Select ANY connected device in the room as the Active Speaker!
+      // 3b. Spotify Connect Style: Select ANY connected device in the room as Active Speaker
       if (msg.type === 'set_active_player' && typeof msg.targetDeviceId === 'string') {
         let targetEntry = null;
         for (const [clientWs, info] of room.clients.entries()) {
@@ -238,7 +376,6 @@ function attachWebSocketHub(httpServer) {
 
         const [, targetInfo] = targetEntry;
 
-        // Interpolate current playback position up to this exact millisecond for seamless audio handoff
         if (room.playback.isPlaying && room.playback.updatedAt > 0) {
           const elapsed = Math.max(0, Date.now() - room.playback.updatedAt);
           const nextPos = room.playback.positionMs + elapsed;
@@ -317,28 +454,68 @@ function attachWebSocketHub(httpServer) {
         return;
       }
 
-      // 5. Remote Control Command -> instant <5ms relay to active Player(s)
+      // 5. Remote Control Command -> instant <5ms relay to active Player
       if (msg.type === 'remote_command' && msg.command) {
-        const cmd = msg.command;
+        const cmd = { ...msg.command };
+        const actorLabel = sender.accountName || sender.deviceName;
 
-        // Keep room.playback.queue & queueMode accurate:
-        // - mode === 'playlist': keep full playlist queue
-        // - mode === 'radio': reset old queue to [cmd.track] so fresh YouTube recommendations replace it
         if (cmd.action === 'PLAY_TRACK' && cmd.track) {
+          cmd.track = {
+            ...cmd.track,
+            addedBy: cmd.track.addedBy || actorLabel,
+          };
           room.playback.currentTrack = cmd.track;
+
           if (cmd.mode === 'playlist' && Array.isArray(cmd.queue) && cmd.queue.length > 0) {
+            cmd.queue = cmd.queue.map((t) => ({
+              ...t,
+              addedBy: t.addedBy || actorLabel,
+            }));
             room.playback.queueMode = 'playlist';
             room.playback.queue = cmd.queue;
           } else {
             room.playback.queueMode = 'radio';
-            room.playback.queue = [cmd.track];
+            if (Array.isArray(cmd.initialRadioQueue) && cmd.initialRadioQueue.length > 0) {
+              cmd.initialRadioQueue = [
+                cmd.track,
+                ...cmd.initialRadioQueue
+                  .filter((t) => t && t.id !== cmd.track.id)
+                  .map((t) => ({ ...t, addedBy: t.addedBy || `Gợi ý từ ${actorLabel}` })),
+              ];
+              room.playback.queue = cmd.initialRadioQueue;
+            } else {
+              room.playback.queue = [cmd.track];
+            }
           }
           registerKnownPlaybackTracks(room.playback);
         } else if (cmd.action === 'QUEUE_ADD' && cmd.track) {
+          cmd.track = {
+            ...cmd.track,
+            addedBy: cmd.track.addedBy || actorLabel,
+          };
           if (!room.playback.queue.some((t) => t.id === cmd.track.id)) {
             room.playback.queue = [...room.playback.queue, cmd.track];
           }
           registerKnownPlaybackTracks(room.playback);
+        } else if (
+          cmd.action === 'SYNC_RADIO_QUEUE' &&
+          cmd.seedTrackId &&
+          Array.isArray(cmd.tracks)
+        ) {
+          cmd.tracks = cmd.tracks.map((t) => ({
+            ...t,
+            addedBy: t.addedBy || `Gợi ý theo ${actorLabel}`,
+          }));
+          if (
+            room.playback.currentTrack?.id === cmd.seedTrackId &&
+            room.playback.queueMode === 'radio'
+          ) {
+            room.playback.queue = [
+              room.playback.currentTrack,
+              ...cmd.tracks.filter((t) => t.id !== cmd.seedTrackId),
+            ];
+            registerKnownPlaybackTracks(room.playback);
+          }
         }
 
         let deliveredToPlayer = false;
@@ -349,13 +526,12 @@ function attachWebSocketHub(httpServer) {
               type: 'execute_command',
               command: cmd,
               fromDeviceId: sender.deviceId,
-              fromDeviceName: sender.deviceName,
+              fromDeviceName: actorLabel,
             });
             deliveredToPlayer = true;
           }
         }
 
-        // Optimistically update room snapshot if no Player device has joined yet
         if (!deliveredToPlayer) {
           if (cmd.action === 'PLAY_TRACK' && cmd.track) {
             room.playback.currentTrack = cmd.track;
@@ -386,18 +562,18 @@ function attachWebSocketHub(httpServer) {
         return;
       }
 
-      // 6. Library (Playlists & Liked Songs) Zero-DB Sync across paired devices
-      if (msg.type === 'library_sync' && msg.library) {
+      // 6. Library Sync (Restricted to room owners / non-guest devices so Guests don't overwrite Host library)
+      if (msg.type === 'library_sync' && msg.library && !sender.isGuest) {
         const saved = saveLibrary(activeCode, msg.library);
-        broadcastToRoom(
-          room,
-          {
-            type: 'library_synced',
-            library: saved,
-            fromDeviceId: sender.deviceId,
-          },
-          ws
-        );
+        for (const [clientWs, info] of room.clients.entries()) {
+          if (clientWs !== ws && !info.isGuest && clientWs.readyState === WebSocket.OPEN) {
+            sendJson(clientWs, {
+              type: 'library_synced',
+              library: saved,
+              fromDeviceId: sender.deviceId,
+            });
+          }
+        }
       }
     });
 
@@ -410,7 +586,6 @@ function attachWebSocketHub(httpServer) {
     });
   });
 
-  // 30-second keepalive heartbeat so mobile NAT / Wi-Fi routers never drop idle Remotes
   const heartbeatInterval = setInterval(() => {
     for (const ws of wss.clients) {
       if (ws.__isAlive === false) {
@@ -423,13 +598,27 @@ function attachWebSocketHub(httpServer) {
     }
   }, 30000);
 
-  const unsubscribeAuth = onAuthStatusChanged((authSnapshot) => {
+  // Send OAuth updates ONLY to WebSocket connections matching that specific user's sessionId!
+  const unsubscribeAuth = onAuthStatusChanged((authSnapshot, targetSessionId) => {
+    if (
+      authSnapshot?.loggedIn &&
+      authSnapshot?.account?.guestPin &&
+      authSnapshot?.account?.personalRoomId
+    ) {
+      guestPinToAccountRoom.set(
+        authSnapshot.account.guestPin,
+        authSnapshot.account.personalRoomId
+      );
+    }
     const encoded = JSON.stringify({
       type: 'youtube_auth_updated',
       auth: authSnapshot,
     });
     for (const clientWs of wss.clients) {
-      if (clientWs.readyState === WebSocket.OPEN) {
+      if (
+        clientWs.readyState === WebSocket.OPEN &&
+        (!targetSessionId || clientWs.__sessionId === targetSessionId)
+      ) {
         clientWs.send(encoded);
       }
     }
@@ -448,24 +637,12 @@ function attachWebSocketHub(httpServer) {
 }
 
 function getActiveRoomsSummary() {
-  const list = [];
-  for (const room of rooms.values()) {
-    if (room.clients.size === 0) continue;
-    const devices = serializeDevices(room);
-    const players = devices.filter((d) => d.role === 'player');
-    list.push({
-      roomCode: room.roomCode,
-      deviceCount: devices.length,
-      playerCount: players.length,
-      primaryPlayerName: players[0]?.deviceName || devices[0]?.deviceName || 'Room',
-      currentTrack: room.playback.currentTrack,
-      isPlaying: room.playback.isPlaying,
-    });
-  }
-  return list;
+  // Same-network auto-discovery disabled per user preference (1 Google account = 1 personal room + explicit PIN history)
+  return [];
 }
 
 module.exports = {
+  extractRequestIp,
   attachWebSocketHub,
   getActiveRoomsSummary,
 };

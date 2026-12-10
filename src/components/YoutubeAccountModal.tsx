@@ -10,7 +10,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { YoutubeAuthStatus } from '../types/music.types';
 import { glassTheme } from '../theme/glassTheme';
 import { GlassPanel } from './GlassPanel';

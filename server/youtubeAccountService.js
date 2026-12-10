@@ -1,15 +1,20 @@
 /**
- * YouTube / Google Account OAuth2 (TV Device Code Flow: google.com/device),
- * Personalized Recommendations Feed, and Infinite Autoplay Radio ("Up Next") Engine.
+ * Multi-User Isolated YouTube / Google Account OAuth2 (TV Device Code Flow: google.com/device),
+ * Deterministic Personal Account Room Derivation (Spotify Connect Style),
+ * Personalized Recommendations Feed, and Infinite Autoplay Radio Engine.
  *
- * Architectural Note:
- * - Google's TV Device Code OAuth issues a Bearer token scoped to the 'TV' (TVHTML5) InnerTube client.
- * - Authenticated requests MUST execute with `{ client: 'TV' }` (returning `shelfRenderer` / `tileRenderer`),
- *   while unauthenticated fallback requests use a separate anonymous `Innertube` client (`ytAnon`).
+ * Isolation & Security Design:
+ * - Every client device sends its own `X-YB-Session` token (`sess_...`).
+ * - Each `sessionId` holds its own isolated `Innertube` OAuth session, Playlists, and Recommendations.
+ * - Devices signed into the SAME Google Account derive the exact same `personalRoomId` (`acct_<16hex>`)
+ *   and `guestPin` (6-digit Guest Jam invite code), auto-pairing across Wi-Fi / 4G without manual codes!
+ * - Legacy single-user `google_oauth_tokens.json` is left intact on disk and migrated once to the
+ *   first local owner session so existing local logins are preserved seamlessly.
  */
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
   VIDEO_ID_REGEX,
   cacheAndReturnTrack,
@@ -17,18 +22,140 @@ const {
 } = require('./youtubeEngine');
 
 const DATA_DIR = path.resolve(__dirname, 'data');
-const OAUTH_FILE = path.join(DATA_DIR, 'google_oauth_tokens.json');
-
-let ytAuthClient = null;
-let authInitPromise = null;
+const LEGACY_OAUTH_FILE = path.join(DATA_DIR, 'google_oauth_tokens.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'youtube_sessions.json');
 
 let ytAnonClient = null;
 let anonInitPromise = null;
 
-let pendingDeviceAuth = null; // { userCode, verificationUrl, intervalSec, expiresAt }
-let cachedAccountProfile = null; // { name, handle, photoUrl }
-let lastAuthError = null;
+// sessionId -> { yt, initPromise, credentials, profile, pendingDeviceAuth, lastError, updatedAt }
+const sessionMap = new Map();
+let persistedStore = {
+  migratedLegacyOwner: false,
+  sessions: {},
+};
+let flushTimer = null;
 const authListeners = new Set();
+
+function sanitizeSessionId(raw) {
+  const clean = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 72);
+  return clean.length >= 8 ? clean : 'anon_default_session';
+}
+
+function isLocalNetworkIp(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase();
+  if (!ip) return false;
+  return (
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === '::ffff:127.0.0.1' ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('::ffff:192.168.') ||
+    ip.startsWith('10.') ||
+    ip.startsWith('::ffff:10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip.replace('::ffff:', ''))
+  );
+}
+
+function loadSessionsStoreFromDisk() {
+  try {
+    if (fs.existsSync(SESSIONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        persistedStore = {
+          migratedLegacyOwner: Boolean(parsed.migratedLegacyOwner),
+          sessions:
+            parsed.sessions && typeof parsed.sessions === 'object'
+              ? parsed.sessions
+              : {},
+        };
+      }
+    }
+  } catch {
+    persistedStore = { migratedLegacyOwner: false, sessions: {} };
+  }
+}
+
+function scheduleSaveSessionsStore() {
+  if (flushTimer) clearTimeout(flushTimer);
+  flushTimer = setTimeout(() => {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const out = {
+        migratedLegacyOwner: persistedStore.migratedLegacyOwner,
+        sessions: {},
+      };
+      for (const [sid, entry] of sessionMap.entries()) {
+        if (entry.credentials && (entry.credentials.access_token || entry.credentials.refresh_token)) {
+          out.sessions[sid] = {
+            credentials: entry.credentials,
+            profile: entry.profile || null,
+            updatedAt: entry.updatedAt || Date.now(),
+          };
+        }
+      }
+      // Keep previously persisted sessions that haven't been hydrated into RAM yet
+      for (const [sid, saved] of Object.entries(persistedStore.sessions)) {
+        if (!sessionMap.has(sid) && saved?.credentials) {
+          out.sessions[sid] = saved;
+        }
+      }
+      persistedStore.sessions = out.sessions;
+      const tmp = `${SESSIONS_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf8');
+      fs.renameSync(tmp, SESSIONS_FILE);
+    } catch {
+      // Non-fatal persistence error
+    }
+  }, 200);
+  if (flushTimer.unref) flushTimer.unref();
+}
+
+function loadLegacyTokensOnceIfEligible(sessionId, clientIp) {
+  if (persistedStore.migratedLegacyOwner) return null;
+  if (
+    sessionId === 'anon_default_session' ||
+    sessionId.startsWith('sess_test_')
+  ) {
+    return null;
+  }
+  if (!isLocalNetworkIp(clientIp)) return null;
+
+  try {
+    if (!fs.existsSync(LEGACY_OAUTH_FILE)) return null;
+    const raw = JSON.parse(fs.readFileSync(LEGACY_OAUTH_FILE, 'utf8'));
+    if (raw && (raw.access_token || raw.refresh_token)) {
+      persistedStore.migratedLegacyOwner = true;
+      persistedStore.sessions[sessionId] = {
+        credentials: raw,
+        profile: null,
+        updatedAt: Date.now(),
+      };
+      scheduleSaveSessionsStore();
+      return raw;
+    }
+  } catch {
+    // Ignore unreadable legacy file
+  }
+  return null;
+}
+
+loadSessionsStoreFromDisk();
+
+function deriveAccountRoomIdentity(identitySeed) {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`youtubebox_v3_account:${String(identitySeed).toLowerCase().trim()}`)
+    .digest('hex');
+  const accountId = hash.slice(0, 16);
+  const personalRoomId = `acct_${accountId}`;
+  const pinNum = 100000 + (parseInt(hash.slice(16, 24), 16) % 900000);
+  const guestPin = String(pinNum);
+  return { accountId, personalRoomId, guestPin };
+}
 
 function parseSimpleDuration(rawText) {
   if (!rawText || typeof rawText !== 'string') return 0;
@@ -41,15 +168,10 @@ function parseSimpleDuration(rawText) {
   return 0;
 }
 
-/**
- * Extracts a normalized Track from a YouTube TV `tileRenderer` node
- * (returned by authenticated `{ client: 'TV' }` /browse and /next endpoints).
- */
 function extractTrackFromTvTile(tileObj) {
   const tr = tileObj?.tileRenderer || tileObj;
   if (!tr || typeof tr !== 'object') return null;
 
-  // Exclude YouTube Shorts & non-video tiles (channels, folders, etc.)
   if (tr.style === 'TILE_STYLE_YTLR_SHORTS') return null;
   if (tr.contentType && tr.contentType !== 'TILE_CONTENT_TYPE_VIDEO') return null;
 
@@ -104,9 +226,6 @@ function extractTrackFromTvTile(tileObj) {
   });
 }
 
-/**
- * Extracts a normalized Track from standard Web / YTMusic AST nodes (anonymous fallback).
- */
 function extractTrackFromAnonNode(node) {
   if (!node || typeof node !== 'object') return null;
   if (node.tileRenderer) return extractTrackFromTvTile(node);
@@ -215,45 +334,10 @@ function extractShelvesFromTvData(rawData) {
   return shelves;
 }
 
-function saveTokensToDisk(credentials) {
-  try {
-    if (!credentials) return;
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${OAUTH_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(credentials, null, 2), 'utf8');
-    fs.renameSync(tmp, OAUTH_FILE);
-  } catch {
-    // Non-fatal persistence error
-  }
-}
-
-function loadTokensFromDisk() {
-  try {
-    if (!fs.existsSync(OAUTH_FILE)) return null;
-    const raw = JSON.parse(fs.readFileSync(OAUTH_FILE, 'utf8'));
-    if (raw && (raw.access_token || raw.refresh_token)) {
-      return raw;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function deleteTokensFromDisk() {
-  try {
-    if (fs.existsSync(OAUTH_FILE)) {
-      fs.unlinkSync(OAUTH_FILE);
-    }
-  } catch {
-    // Ignore
-  }
-}
-
 function findAccountItemNode(root) {
   let found = null;
   function walk(obj) {
-    if (!obj || typeof obj !== 'object' || found) return;
+    if (!obj || typeof obj !== 'object') return;
     if (obj.type === 'AccountItem' || obj.account_name) {
       if (!found || obj.is_selected) {
         found = obj;
@@ -268,9 +352,9 @@ function findAccountItemNode(root) {
   return found;
 }
 
-async function refreshAccountProfile(yt) {
+async function refreshSessionProfile(entry) {
   try {
-    const info = await yt.account.getInfo();
+    const info = await entry.yt.account.getInfo();
     const acc = findAccountItemNode(info);
 
     if (acc) {
@@ -285,81 +369,110 @@ async function refreshAccountProfile(yt) {
       const photos = Array.isArray(acc.account_photo) ? acc.account_photo : [];
       const photoUrl = photos[0]?.url || null;
 
-      cachedAccountProfile = {
-        name: String(name).trim() || 'Tài khoản YouTube',
-        handle: handle ? String(handle).trim() : null,
+      // Stable unique account identifier so ALL devices signed into this Google account share 1 room
+      const stableTokens =
+        acc?.endpoint?.payload?.supportedTokens ||
+        acc?.service_endpoint?.selectActiveIdentityEndpoint?.supportedTokens ||
+        [];
+      let datasyncId = '';
+      for (const tok of Array.isArray(stableTokens) ? stableTokens : []) {
+        const dsid =
+          tok?.datasyncIdToken?.datasyncIdToken ||
+          tok?.accountStateToken?.obfuscatedGaiaId ||
+          '';
+        if (dsid) {
+          datasyncId = String(dsid).split('||')[0];
+          break;
+        }
+      }
+
+      const cleanName = String(name).trim() || 'Tài khoản YouTube';
+      const cleanHandle = handle ? String(handle).trim() : null;
+      const seed = datasyncId || cleanHandle || `${cleanName}:${photoUrl || ''}`;
+      const { accountId, personalRoomId, guestPin } = deriveAccountRoomIdentity(seed);
+
+      entry.profile = {
+        id: accountId,
+        name: cleanName,
+        handle: cleanHandle,
         photoUrl,
+        personalRoomId,
+        guestPin,
       };
-      return cachedAccountProfile;
+      entry.updatedAt = Date.now();
+      scheduleSaveSessionsStore();
+      return entry.profile;
     }
   } catch {
     // Fallback below
   }
 
-  cachedAccountProfile = {
+  const fallbackSeed = entry.credentials?.refresh_token || `sess_${Date.now()}`;
+  const { accountId, personalRoomId, guestPin } = deriveAccountRoomIdentity(fallbackSeed);
+  entry.profile = {
+    id: accountId,
     name: 'Tài khoản YouTube đã kết nối',
     handle: null,
     photoUrl: null,
+    personalRoomId,
+    guestPin,
   };
-  return cachedAccountProfile;
+  entry.updatedAt = Date.now();
+  scheduleSaveSessionsStore();
+  return entry.profile;
 }
 
-function notifyAuthListeners() {
-  const snapshot = getAuthStatusSync();
+function buildAuthStatusSnapshot(entry) {
+  const loggedIn = Boolean(entry?.yt?.session?.logged_in);
+  if (
+    entry?.pendingDeviceAuth &&
+    entry.pendingDeviceAuth.expiresAt &&
+    entry.pendingDeviceAuth.expiresAt < Date.now()
+  ) {
+    entry.pendingDeviceAuth = null;
+  }
+
+  return {
+    loggedIn,
+    status: loggedIn
+      ? 'signed_in'
+      : entry?.pendingDeviceAuth
+      ? 'pending'
+      : 'signed_out',
+    account: loggedIn ? entry.profile : null,
+    pendingAuth: loggedIn ? null : entry?.pendingDeviceAuth || null,
+    error: entry?.lastError || null,
+  };
+}
+
+function notifyAuthListeners(sessionId, entry) {
+  const snapshot = buildAuthStatusSnapshot(entry);
   for (const listener of authListeners) {
     try {
-      listener(snapshot);
+      listener(snapshot, sessionId);
     } catch {
       // Ignore listener failure
     }
   }
 }
 
-function bindSessionEvents(yt) {
-  yt.session.on('update-credentials', ({ credentials }) => {
-    saveTokensToDisk(credentials);
-  });
-
-  yt.session.on('auth', async ({ credentials }) => {
-    // Mark logged_in immediately before querying profile (youtubei.js's own once('auth') runs after ours)
-    yt.session.logged_in = true;
-    pendingDeviceAuth = null;
-    lastAuthError = null;
-    if (credentials) {
-      saveTokensToDisk(credentials);
-    }
-    await refreshAccountProfile(yt);
-    notifyAuthListeners();
-  });
-
-  yt.session.on('auth-error', (err) => {
-    pendingDeviceAuth = null;
-    lastAuthError = err?.message || 'Xác thực Google thất bại hoặc đã hết hạn.';
-    notifyAuthListeners();
-  });
-}
-
-async function createInnertubeInstance(bindAuth = false) {
+async function createInnertubeInstance() {
   const { Innertube, UniversalCache, Log } = await import('youtubei.js');
   if (Log && Log.setLevel && Log.Level) {
     Log.setLevel(Log.Level.NONE);
   }
-  const instance = await Innertube.create({
+  return Innertube.create({
     cache: new UniversalCache(false),
     lang: 'vi',
     location: 'VN',
     generate_session_locally: true,
   });
-  if (bindAuth) {
-    bindSessionEvents(instance);
-  }
-  return instance;
 }
 
 async function getAnonInnertube() {
   if (ytAnonClient) return ytAnonClient;
   if (!anonInitPromise) {
-    anonInitPromise = createInnertubeInstance(false)
+    anonInitPromise = createInnertubeInstance()
       .then((inst) => {
         ytAnonClient = inst;
         return inst;
@@ -372,80 +485,139 @@ async function getAnonInnertube() {
   return anonInitPromise;
 }
 
-async function getAccountInnertube() {
-  if (ytAuthClient) return ytAuthClient;
-  if (!authInitPromise) {
-    authInitPromise = (async () => {
-      const instance = await createInnertubeInstance(true);
-      const savedTokens = loadTokensFromDisk();
-      if (savedTokens) {
+function bindEntryEvents(sessionId, entry) {
+  const yt = entry.yt;
+
+  yt.session.on('update-credentials', ({ credentials }) => {
+    if (credentials) {
+      entry.credentials = credentials;
+      entry.updatedAt = Date.now();
+      scheduleSaveSessionsStore();
+    }
+  });
+
+  yt.session.on('auth', async ({ credentials }) => {
+    yt.session.logged_in = true;
+    entry.pendingDeviceAuth = null;
+    entry.lastError = null;
+    if (credentials) {
+      entry.credentials = credentials;
+    }
+    await refreshSessionProfile(entry);
+    scheduleSaveSessionsStore();
+    notifyAuthListeners(sessionId, entry);
+  });
+
+  yt.session.on('auth-error', (err) => {
+    entry.pendingDeviceAuth = null;
+    entry.lastError = err?.message || 'Xác thực Google thất bại hoặc đã hết hạn.';
+    notifyAuthListeners(sessionId, entry);
+  });
+}
+
+async function getOrCreateSessionEntry(rawSessionId, clientIp = '') {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  let entry = sessionMap.get(sessionId);
+
+  if (!entry) {
+    const saved = persistedStore.sessions[sessionId];
+    const migratedCreds = !saved ? loadLegacyTokensOnceIfEligible(sessionId, clientIp) : null;
+    entry = {
+      sessionId,
+      yt: null,
+      initPromise: null,
+      credentials: saved?.credentials || migratedCreds || null,
+      profile: saved?.profile || null,
+      pendingDeviceAuth: null,
+      lastError: null,
+      updatedAt: saved?.updatedAt || Date.now(),
+    };
+    sessionMap.set(sessionId, entry);
+  }
+
+  if (entry.yt) return entry;
+
+  if (!entry.initPromise) {
+    entry.initPromise = (async () => {
+      const instance = await createInnertubeInstance();
+      entry.yt = instance;
+      bindEntryEvents(sessionId, entry);
+
+      if (entry.credentials) {
         try {
-          await instance.session.signIn(savedTokens);
-          if (!cachedAccountProfile) {
-            await refreshAccountProfile(instance);
+          await instance.session.signIn(entry.credentials);
+          if (!entry.profile || !entry.profile.personalRoomId) {
+            await refreshSessionProfile(entry);
           }
         } catch {
-          deleteTokensFromDisk();
+          entry.credentials = null;
+          entry.profile = null;
+          delete persistedStore.sessions[sessionId];
+          scheduleSaveSessionsStore();
         }
       }
-      ytAuthClient = instance;
-      return instance;
+      return entry;
     })().catch((err) => {
-      authInitPromise = null;
+      entry.initPromise = null;
       throw err;
     });
   }
-  return authInitPromise;
+
+  return entry.initPromise;
 }
 
-function getAuthStatusSync() {
-  const loggedIn = Boolean(ytAuthClient?.session?.logged_in);
-  if (
-    pendingDeviceAuth &&
-    pendingDeviceAuth.expiresAt &&
-    pendingDeviceAuth.expiresAt < Date.now()
-  ) {
-    pendingDeviceAuth = null;
-  }
-
-  return {
-    loggedIn,
-    status: loggedIn
-      ? 'signed_in'
-      : pendingDeviceAuth
-      ? 'pending'
-      : 'signed_out',
-    account: loggedIn ? cachedAccountProfile : null,
-    pendingAuth: loggedIn ? null : pendingDeviceAuth,
-    error: lastAuthError,
-  };
-}
-
-async function getAuthStatus() {
-  const yt = await getAccountInnertube();
-  if (yt.session.logged_in && !cachedAccountProfile) {
-    await refreshAccountProfile(yt);
-  }
-  return getAuthStatusSync();
-}
-
-async function startGoogleDeviceSignIn() {
-  const yt = await getAccountInnertube();
-  if (yt.session.logged_in) {
-    if (!cachedAccountProfile) {
-      await refreshAccountProfile(yt);
+function getSessionAuthSnapshotSync(rawSessionId) {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  const entry = sessionMap.get(sessionId);
+  if (!entry) {
+    const saved = persistedStore.sessions[sessionId];
+    if (saved?.profile?.personalRoomId) {
+      return {
+        loggedIn: true,
+        status: 'signed_in',
+        account: saved.profile,
+        pendingAuth: null,
+        error: null,
+      };
     }
-    return getAuthStatusSync();
+    return {
+      loggedIn: false,
+      status: 'signed_out',
+      account: null,
+      pendingAuth: null,
+      error: null,
+    };
+  }
+  return buildAuthStatusSnapshot(entry);
+}
+
+async function getAuthStatus(rawSessionId, clientIp = '') {
+  const entry = await getOrCreateSessionEntry(rawSessionId, clientIp);
+  if (entry.yt.session.logged_in && (!entry.profile || !entry.profile.personalRoomId)) {
+    await refreshSessionProfile(entry);
+  }
+  return buildAuthStatusSnapshot(entry);
+}
+
+async function startGoogleDeviceSignIn(rawSessionId, clientIp = '') {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  const entry = await getOrCreateSessionEntry(sessionId, clientIp);
+
+  if (entry.yt.session.logged_in) {
+    if (!entry.profile || !entry.profile.personalRoomId) {
+      await refreshSessionProfile(entry);
+    }
+    return buildAuthStatusSnapshot(entry);
   }
 
   if (
-    pendingDeviceAuth &&
-    pendingDeviceAuth.expiresAt > Date.now() + 30000
+    entry.pendingDeviceAuth &&
+    entry.pendingDeviceAuth.expiresAt > Date.now() + 30000
   ) {
-    return getAuthStatusSync();
+    return buildAuthStatusSnapshot(entry);
   }
 
-  lastAuthError = null;
+  entry.lastError = null;
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -457,67 +629,86 @@ async function startGoogleDeviceSignIn() {
     }, 10000);
 
     const onPending = (data) => {
-      pendingDeviceAuth = {
+      entry.pendingDeviceAuth = {
         userCode: data.user_code,
         verificationUrl: data.verification_url || 'https://www.google.com/device',
         intervalSec: Number(data.interval) || 5,
         expiresAt: Date.now() + (Number(data.expires_in) || 1800) * 1000,
       };
-      notifyAuthListeners();
+      notifyAuthListeners(sessionId, entry);
 
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
-        resolve(getAuthStatusSync());
+        resolve(buildAuthStatusSnapshot(entry));
       }
     };
 
-    yt.session.once('auth-pending', onPending);
+    entry.yt.session.once('auth-pending', onPending);
 
-    yt.session.signIn().catch((err) => {
-      yt.session.off('auth-pending', onPending);
-      pendingDeviceAuth = null;
-      lastAuthError = err?.message || 'Đăng nhập Google bị hủy hoặc hết hạn.';
-      notifyAuthListeners();
+    entry.yt.session.signIn().catch((err) => {
+      entry.yt.session.off('auth-pending', onPending);
+      entry.pendingDeviceAuth = null;
+      entry.lastError = err?.message || 'Đăng nhập Google bị hủy hoặc hết hạn.';
+      notifyAuthListeners(sessionId, entry);
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
-        reject(new Error(lastAuthError));
+        reject(new Error(entry.lastError));
       }
     });
   });
 }
 
-async function signOutGoogleAccount() {
-  deleteTokensFromDisk();
-  pendingDeviceAuth = null;
-  cachedAccountProfile = null;
-  lastAuthError = null;
+async function signOutGoogleAccount(rawSessionId) {
+  const sessionId = sanitizeSessionId(rawSessionId);
+  const entry = sessionMap.get(sessionId);
 
-  if (ytAuthClient?.session?.logged_in) {
-    try {
-      await ytAuthClient.session.signOut();
-    } catch {
-      // Ignore revoke errors
+  delete persistedStore.sessions[sessionId];
+  scheduleSaveSessionsStore();
+
+  if (entry) {
+    entry.credentials = null;
+    entry.pendingDeviceAuth = null;
+    entry.profile = null;
+    entry.lastError = null;
+
+    if (entry.yt?.session?.logged_in) {
+      try {
+        await entry.yt.session.signOut();
+      } catch {
+        // Ignore revoke errors
+      }
     }
+
+    const freshYt = await createInnertubeInstance();
+    entry.yt = freshYt;
+    entry.initPromise = Promise.resolve(entry);
+    bindEntryEvents(sessionId, entry);
+    notifyAuthListeners(sessionId, entry);
+    return buildAuthStatusSnapshot(entry);
   }
 
-  ytAuthClient = await createInnertubeInstance(true);
-  authInitPromise = Promise.resolve(ytAuthClient);
-  notifyAuthListeners();
-  return getAuthStatusSync();
+  return {
+    loggedIn: false,
+    status: 'signed_out',
+    account: null,
+    pendingAuth: null,
+    error: null,
+  };
 }
 
 // ============================================================================
-// INFINITE AUTOPLAY RADIO ("UP NEXT" SIMILAR SONGS LIKE YOUTUBE)
+// INFINITE AUTOPLAY RADIO ("UP NEXT" SIMILAR SONGS PER USER SESSION)
 // ============================================================================
-async function getRadioUpNext(seedVideoId, excludeIds = [], limit = 20) {
+async function getRadioUpNext(seedVideoId, excludeIds = [], limit = 20, rawSessionId = '') {
   const cleanId = String(seedVideoId || '').trim();
   if (!VIDEO_ID_REGEX.test(cleanId)) {
     return { tracks: [], personalized: false };
   }
 
-  const yt = await getAccountInnertube();
+  const entry = await getOrCreateSessionEntry(rawSessionId);
+  const yt = entry.yt;
   const isLoggedIn = Boolean(yt.session.logged_in);
   const excluded = new Set([cleanId, ...excludeIds]);
   const collected = [];
@@ -529,7 +720,6 @@ async function getRadioUpNext(seedVideoId, excludeIds = [], limit = 20) {
     collected.push(track);
   };
 
-  // 1. Authenticated TV /next Music Radio Mix (RD<videoId> — 50 pure personalized music tracks!)
   if (isLoggedIn) {
     try {
       const tvNext = await yt.actions.execute('/next', {
@@ -555,7 +745,6 @@ async function getRadioUpNext(seedVideoId, excludeIds = [], limit = 20) {
     }
   }
 
-  // 2. Anonymous Watch-Next + YouTube Music AutoMix complement
   if (collected.length < limit) {
     const anon = await getAnonInnertube();
     const [watchInfo, musicUpNext] = await Promise.all([
@@ -596,20 +785,20 @@ async function getRadioUpNext(seedVideoId, excludeIds = [], limit = 20) {
 }
 
 // ============================================================================
-// PERSONALIZED YOUTUBE HOME & LIBRARY RECOMMENDATIONS
+// PERSONALIZED YOUTUBE HOME & LIBRARY RECOMMENDATIONS (ISOLATED PER SESSION)
 // ============================================================================
-async function getRecommendationsFeed(seedVideoId = null) {
-  const yt = await getAccountInnertube();
+async function getRecommendationsFeed(seedVideoId = null, rawSessionId = '', clientIp = '') {
+  const entry = await getOrCreateSessionEntry(rawSessionId, clientIp);
+  const yt = entry.yt;
   const isPersonalized = Boolean(yt.session.logged_in);
 
-  if (isPersonalized && !cachedAccountProfile) {
-    await refreshAccountProfile(yt);
+  if (isPersonalized && (!entry.profile || !entry.profile.personalRoomId)) {
+    await refreshSessionProfile(entry);
   }
 
   const sections = [];
   const globalSeen = new Set();
 
-  // 1. Authenticated Google Account Personalized YouTube Music + Home + Library Shelves ({ client: 'TV' })
   if (isPersonalized) {
     const [tvMusic, tvHome, tvLibrary] = await Promise.all([
       yt.actions.execute('/browse', { browseId: 'FEtopics_music', client: 'TV' }).catch(() => null),
@@ -617,7 +806,6 @@ async function getRecommendationsFeed(seedVideoId = null) {
       yt.actions.execute('/browse', { browseId: 'FElibrary', client: 'TV' }).catch(() => null),
     ]);
 
-    // 1a. Pure Music Personalized Shelves (Đã phát gần đây, Nghe lại, Bản phối lại...)
     if (tvMusic?.data) {
       const musicShelves = extractShelvesFromTvData(tvMusic.data);
       musicShelves.forEach((shelf, idx) => {
@@ -641,7 +829,6 @@ async function getRecommendationsFeed(seedVideoId = null) {
       });
     }
 
-    // 1b. Main YouTube Home Personalized Shelves
     if (tvHome?.data) {
       const homeShelves = extractShelvesFromTvData(tvHome.data);
       homeShelves.forEach((shelf, idx) => {
@@ -657,8 +844,8 @@ async function getRecommendationsFeed(seedVideoId = null) {
         }
         if (tracks.length > 0) {
           const niceTitle =
-            shelf.title === 'Đề xuất' && cachedAccountProfile?.name
-              ? `Đề xuất YouTube cho ${cachedAccountProfile.name}`
+            shelf.title === 'Đề xuất' && entry.profile?.name
+              ? `Đề xuất YouTube cho ${entry.profile.name}`
               : shelf.title || `Đề xuất #${idx + 1}`;
           sections.push({
             id: `tv_home_${idx}`,
@@ -671,7 +858,6 @@ async function getRecommendationsFeed(seedVideoId = null) {
 
     if (tvLibrary?.data) {
       const libShelves = extractShelvesFromTvData(tvLibrary.data);
-      // Prioritize "Video đã thích" & "Video đã xem" from user's YouTube Library!
       const wantedTitles = ['Video đã thích', 'Video đã xem', 'Xem sau'];
       libShelves.forEach((shelf, idx) => {
         if (!wantedTitles.some((w) => shelf.title.includes(w))) return;
@@ -695,9 +881,8 @@ async function getRecommendationsFeed(seedVideoId = null) {
     }
   }
 
-  // 2. Seed-based similar tracks ("Gợi ý tương tự bài bạn vừa nghe")
   if (seedVideoId && VIDEO_ID_REGEX.test(seedVideoId)) {
-    const seedRadio = await getRadioUpNext(seedVideoId, [], 10).catch(() => null);
+    const seedRadio = await getRadioUpNext(seedVideoId, [], 10, rawSessionId).catch(() => null);
     if (seedRadio && Array.isArray(seedRadio.tracks)) {
       const tracks = seedRadio.tracks.filter((t) => !globalSeen.has(t.id));
       for (const t of tracks) globalSeen.add(t.id);
@@ -711,7 +896,6 @@ async function getRecommendationsFeed(seedVideoId = null) {
     }
   }
 
-  // 3. Supplement with YouTube Music Mixes if we still need more shelves (or when signed out)
   if (sections.length < 2) {
     try {
       const anon = await getAnonInnertube();
@@ -749,7 +933,7 @@ async function getRecommendationsFeed(seedVideoId = null) {
 
   return {
     personalized: isPersonalized,
-    account: isPersonalized ? cachedAccountProfile : null,
+    account: isPersonalized ? entry.profile : null,
     sections,
   };
 }
@@ -760,7 +944,7 @@ function onAuthStatusChanged(listener) {
 }
 
 // ============================================================================
-// GOOGLE ACCOUNT YOUTUBE PLAYLISTS (PUBLIC, UNLISTED & PRIVATE!)
+// GOOGLE ACCOUNT YOUTUBE PLAYLISTS (ISOLATED PER SESSION)
 // ============================================================================
 function extractPlaylistFromTvTile(tileObj) {
   const tr = tileObj?.tileRenderer || tileObj;
@@ -819,14 +1003,15 @@ function extractPlaylistFromTvTile(tileObj) {
   };
 }
 
-async function getGoogleAccountPlaylists() {
-  const yt = await getAccountInnertube();
+async function getGoogleAccountPlaylists(rawSessionId = '', clientIp = '') {
+  const entry = await getOrCreateSessionEntry(rawSessionId, clientIp);
+  const yt = entry.yt;
   if (!yt.session.logged_in) {
     return { loggedIn: false, account: null, playlists: [] };
   }
 
-  if (!cachedAccountProfile) {
-    await refreshAccountProfile(yt);
+  if (!entry.profile || !entry.profile.personalRoomId) {
+    await refreshSessionProfile(entry);
   }
 
   const res = await yt.actions.execute('/browse', {
@@ -838,7 +1023,6 @@ async function getGoogleAccountPlaylists() {
   const playlists = [];
   const seenIds = new Set();
 
-  // 1. Add special Liked Videos ("VLLL") if user has liked videos shelf
   const likedShelf = shelves.find((s) => s.title.includes('Video đã thích'));
   if (likedShelf && likedShelf.items.length > 0) {
     const firstLikedTrack = extractTrackFromTvTile(likedShelf.items[0]);
@@ -853,7 +1037,6 @@ async function getGoogleAccountPlaylists() {
     seenIds.add('VLLL');
   }
 
-  // 2. Extract all user playlists from "Danh sách phát" (and any playlist tiles across FElibrary)
   for (const shelf of shelves) {
     for (const item of shelf.items) {
       const pl = extractPlaylistFromTvTile(item);
@@ -866,7 +1049,7 @@ async function getGoogleAccountPlaylists() {
 
   return {
     loggedIn: true,
-    account: cachedAccountProfile,
+    account: entry.profile,
     playlists,
   };
 }
@@ -891,11 +1074,12 @@ function findContinuationToken(rawData) {
   return token;
 }
 
-async function getGooglePlaylistTracks(rawBrowseId, maxPages = 10) {
+async function getGooglePlaylistTracks(rawBrowseId, maxPages = 10, rawSessionId = '', clientIp = '') {
   const clean = String(rawBrowseId || '').trim();
   if (!clean) return { tracks: [] };
 
-  const yt = await getAccountInnertube();
+  const entry = await getOrCreateSessionEntry(rawSessionId, clientIp);
+  const yt = entry.yt;
   if (!yt.session.logged_in) {
     throw new Error('Chưa kết nối tài khoản Google / YouTube.');
   }
@@ -964,6 +1148,9 @@ async function getGooglePlaylistTracks(rawBrowseId, maxPages = 10) {
 }
 
 module.exports = {
+  sanitizeSessionId,
+  deriveAccountRoomIdentity,
+  getSessionAuthSnapshotSync,
   getAuthStatus,
   startGoogleDeviceSignIn,
   signOutGoogleAccount,

@@ -1,10 +1,16 @@
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { DeviceRole, LibraryState } from '../types/music.types';
+import {
+  DeviceRole,
+  JoinedRoomHistoryItem,
+  LibraryState,
+} from '../types/music.types';
 
 const KEYS = {
+  AUTH_SESSION_ID: '@youtubebox/auth_session_id_v3',
   DEVICE_IDENTITY: '@youtubebox/device_identity_v2',
   ROOM_CODE: '@youtubebox/room_code_v2',
+  GUEST_ROOM_OVERRIDE: '@youtubebox/guest_room_override_v3',
   DEVICE_ROLE: '@youtubebox/device_role_v2',
   LIBRARY: '@youtubebox/library_v2',
   CUSTOM_SERVER_URL: '@youtubebox/custom_server_url_v2',
@@ -15,13 +21,23 @@ export interface DeviceIdentity {
   deviceName: string;
 }
 
+let memorySessionIdCache: string | null = null;
+
 function generateRandomDigits(length: number): string {
   let out = '';
   for (let i = 0; i < length; i += 1) {
     out += Math.floor(Math.random() * 10).toString();
   }
-  // Avoid leading '000000'
   return out === '000000' ? '482915' : out;
+}
+
+function generateRandomHex(length: number): string {
+  const chars = '0123456789abcdef';
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
 }
 
 function defaultDeviceName(): string {
@@ -56,6 +72,19 @@ async function rawSet(key: string, value: string | null): Promise<void> {
 }
 
 export const storageService = {
+  async getOrCreateAuthSessionId(): Promise<string> {
+    if (memorySessionIdCache) return memorySessionIdCache;
+    const saved = await rawGet(KEYS.AUTH_SESSION_ID);
+    if (saved && /^sess_[a-zA-Z0-9_-]{12,}$/.test(saved)) {
+      memorySessionIdCache = saved;
+      return saved;
+    }
+    const created = `sess_${Platform.OS}_${Date.now().toString(36)}_${generateRandomHex(18)}`;
+    memorySessionIdCache = created;
+    await rawSet(KEYS.AUTH_SESSION_ID, created);
+    return created;
+  },
+
   async getOrCreateIdentity(): Promise<DeviceIdentity> {
     const raw = await rawGet(KEYS.DEVICE_IDENTITY);
     if (raw) {
@@ -82,7 +111,7 @@ export const storageService = {
 
   async getOrCreateRoomCode(): Promise<string> {
     const saved = await rawGet(KEYS.ROOM_CODE);
-    if (saved && /^\d{6}$/.test(saved)) {
+    if (saved && (/^\d{6}$/.test(saved) || /^acct_[a-f0-9]{12,24}$/.test(saved))) {
       return saved;
     }
     const generated = generateRandomDigits(6);
@@ -91,10 +120,19 @@ export const storageService = {
   },
 
   async saveRoomCode(code: string): Promise<string> {
-    const digits = code.replace(/\D/g, '').slice(0, 6);
+    const trimmed = code.trim();
+    if (/^acct_[a-f0-9]{12,24}$/.test(trimmed)) {
+      await rawSet(KEYS.ROOM_CODE, trimmed);
+      return trimmed;
+    }
+    const digits = trimmed.replace(/\D/g, '').slice(0, 6);
     const valid = digits.length === 6 ? digits : generateRandomDigits(6);
     await rawSet(KEYS.ROOM_CODE, valid);
     return valid;
+  },
+
+  async clearLegacyGuestOverride(): Promise<void> {
+    await rawSet(KEYS.GUEST_ROOM_OVERRIDE, null);
   },
 
   async getDeviceRole(): Promise<DeviceRole> {
@@ -111,16 +149,23 @@ export const storageService = {
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as Partial<LibraryState>;
+        const joinedRooms: JoinedRoomHistoryItem[] = Array.isArray(parsed.joinedRooms)
+          ? parsed.joinedRooms.filter(
+              (r): r is JoinedRoomHistoryItem =>
+                Boolean(r && typeof r.roomPin === 'string' && /^\d{6}$/.test(r.roomPin))
+            )
+          : [];
         return {
           likedTracks: Array.isArray(parsed.likedTracks) ? parsed.likedTracks : [],
           playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
+          joinedRooms,
           updatedAt: Number(parsed.updatedAt) || 0,
         };
       } catch {
         // Return empty default
       }
     }
-    return { likedTracks: [], playlists: [], updatedAt: 0 };
+    return { likedTracks: [], playlists: [], joinedRooms: [], updatedAt: 0 };
   },
 
   async saveLibrary(library: LibraryState): Promise<void> {

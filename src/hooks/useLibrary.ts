@@ -1,11 +1,45 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { LibraryState, Playlist, Track } from '../types/music.types';
+import {
+  JoinedRoomHistoryItem,
+  LibraryState,
+  Playlist,
+  Track,
+} from '../types/music.types';
 import { storageService } from '../services/storageService';
 import { apiService } from '../services/apiService';
+
+function sanitizeJoinedRooms(
+  raw: JoinedRoomHistoryItem[] | undefined
+): JoinedRoomHistoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: JoinedRoomHistoryItem[] = [];
+  for (const item of raw) {
+    const pin = String(item?.roomPin || '')
+      .replace(/\D/g, '')
+      .slice(0, 6);
+    if (pin.length !== 6 || pin === '000000' || seen.has(pin)) continue;
+    seen.add(pin);
+    out.push({
+      roomPin: pin,
+      hostName:
+        typeof item.hostName === 'string' && item.hostName.trim()
+          ? item.hostName.trim().slice(0, 48)
+          : null,
+      lastTrackTitle:
+        typeof item.lastTrackTitle === 'string' && item.lastTrackTitle.trim()
+          ? item.lastTrackTitle.trim().slice(0, 90)
+          : null,
+      lastJoinedAt: Number(item.lastJoinedAt) || Date.now(),
+    });
+  }
+  return out.slice(0, 25);
+}
 
 export interface UseLibraryResult {
   likedTracks: Track[];
   playlists: Playlist[];
+  joinedRooms: JoinedRoomHistoryItem[];
   isImporting: boolean;
   libraryError: string | null;
   isLiked: (trackId: string) => boolean;
@@ -14,8 +48,20 @@ export interface UseLibraryResult {
   deletePlaylist: (playlistId: string) => void;
   addTrackToPlaylist: (playlistId: string, track: Track) => void;
   removeTrackFromPlaylist: (playlistId: string, trackId: string) => void;
-  importYoutubePlaylist: (url: string) => Promise<{ playlist: Playlist; elapsedMs: number } | null>;
-  applySyncedLibrary: (incoming: LibraryState, pushBackIfServerEmpty?: (lib: LibraryState) => void) => void;
+  importYoutubePlaylist: (
+    url: string
+  ) => Promise<{ playlist: Playlist; elapsedMs: number } | null>;
+  upsertJoinedRoom: (entry: {
+    roomPin: string;
+    hostName?: string | null;
+    lastTrackTitle?: string | null;
+    bumpTimestamp?: boolean;
+  }) => void;
+  removeJoinedRoom: (roomPin: string) => void;
+  applySyncedLibrary: (
+    incoming: LibraryState,
+    pushBackIfServerEmpty?: (lib: LibraryState) => void
+  ) => void;
   clearLibraryError: () => void;
 }
 
@@ -25,6 +71,7 @@ export function useLibrary(
   const [library, setLibrary] = useState<LibraryState>({
     likedTracks: [],
     playlists: [],
+    joinedRooms: [],
     updatedAt: 0,
   });
   const [isImporting, setIsImporting] = useState<boolean>(false);
@@ -38,22 +85,34 @@ export function useLibrary(
 
   useEffect(() => {
     storageService.getLibrary().then((saved) => {
-      setLibrary(saved);
-      libraryRef.current = saved;
+      const normalized: LibraryState = {
+        likedTracks: saved.likedTracks,
+        playlists: saved.playlists,
+        joinedRooms: sanitizeJoinedRooms(saved.joinedRooms),
+        updatedAt: saved.updatedAt,
+      };
+      setLibrary(normalized);
+      libraryRef.current = normalized;
     });
   }, []);
 
-  const commitMutation = useCallback((producer: (prev: LibraryState) => LibraryState) => {
-    const next = producer(libraryRef.current);
-    const stamped: LibraryState = {
-      ...next,
-      updatedAt: Date.now(),
-    };
-    libraryRef.current = stamped;
-    setLibrary(stamped);
-    storageService.saveLibrary(stamped).catch(() => {});
-    onMutateRef.current?.(stamped);
-  }, []);
+  const commitMutation = useCallback(
+    (producer: (prev: LibraryState) => LibraryState | null) => {
+      const next = producer(libraryRef.current);
+      if (!next) return;
+      const stamped: LibraryState = {
+        likedTracks: next.likedTracks,
+        playlists: next.playlists,
+        joinedRooms: sanitizeJoinedRooms(next.joinedRooms),
+        updatedAt: Date.now(),
+      };
+      libraryRef.current = stamped;
+      setLibrary(stamped);
+      storageService.saveLibrary(stamped).catch(() => {});
+      onMutateRef.current?.(stamped);
+    },
+    []
+  );
 
   const isLiked = useCallback(
     (trackId: string): boolean => {
@@ -177,26 +236,110 @@ export function useLibrary(
     [commitMutation]
   );
 
+  const upsertJoinedRoom = useCallback(
+    (entry: {
+      roomPin: string;
+      hostName?: string | null;
+      lastTrackTitle?: string | null;
+      bumpTimestamp?: boolean;
+    }) => {
+      const pin = String(entry.roomPin || '')
+        .replace(/\D/g, '')
+        .slice(0, 6);
+      if (pin.length !== 6 || pin === '000000') return;
+
+      commitMutation((prev) => {
+        const currentList = sanitizeJoinedRooms(prev.joinedRooms);
+        const existing = currentList.find((r) => r.roomPin === pin);
+        const nextHost =
+          entry.hostName && entry.hostName.trim()
+            ? entry.hostName.trim()
+            : existing?.hostName ?? null;
+        const nextTrack =
+          entry.lastTrackTitle && entry.lastTrackTitle.trim()
+            ? entry.lastTrackTitle.trim()
+            : existing?.lastTrackTitle ?? null;
+
+        // Avoid redundant broadcast if only metadata enrichment ran with identical values
+        if (
+          existing &&
+          !entry.bumpTimestamp &&
+          existing.hostName === nextHost &&
+          existing.lastTrackTitle === nextTrack
+        ) {
+          return null;
+        }
+
+        const updatedItem: JoinedRoomHistoryItem = {
+          roomPin: pin,
+          hostName: nextHost,
+          lastTrackTitle: nextTrack,
+          lastJoinedAt:
+            entry.bumpTimestamp || !existing ? Date.now() : existing.lastJoinedAt,
+        };
+
+        const nextList =
+          entry.bumpTimestamp || !existing
+            ? [updatedItem, ...currentList.filter((r) => r.roomPin !== pin)]
+            : currentList.map((r) => (r.roomPin === pin ? updatedItem : r));
+
+        return {
+          ...prev,
+          joinedRooms: nextList,
+        };
+      });
+    },
+    [commitMutation]
+  );
+
+  const removeJoinedRoom = useCallback(
+    (roomPin: string) => {
+      const pin = String(roomPin || '')
+        .replace(/\D/g, '')
+        .slice(0, 6);
+      if (!pin) return;
+      commitMutation((prev) => ({
+        ...prev,
+        joinedRooms: sanitizeJoinedRooms(prev.joinedRooms).filter(
+          (r) => r.roomPin !== pin
+        ),
+      }));
+    },
+    [commitMutation]
+  );
+
   const applySyncedLibrary = useCallback(
     (
       incoming: LibraryState,
       pushBackIfServerEmpty?: (localLib: LibraryState) => void
     ) => {
       const local = libraryRef.current;
-      const incomingHasItems =
-        incoming.likedTracks.length > 0 || incoming.playlists.length > 0;
-      const localHasItems = local.likedTracks.length > 0 || local.playlists.length > 0;
+      const incomingJoined = sanitizeJoinedRooms(incoming.joinedRooms);
+      const localJoined = sanitizeJoinedRooms(local.joinedRooms);
 
-      if (!incomingHasItems && localHasItems) {
+      const incomingHasItems =
+        incoming.likedTracks.length > 0 ||
+        incoming.playlists.length > 0 ||
+        incomingJoined.length > 0;
+      const localHasItems =
+        local.likedTracks.length > 0 ||
+        local.playlists.length > 0 ||
+        localJoined.length > 0;
+
+      const serverUpdatedAt = Number(incoming.updatedAt) || 0;
+
+      // Only push local data up if server room library has never been saved (updatedAt === 0)
+      if (!incomingHasItems && localHasItems && serverUpdatedAt === 0) {
         pushBackIfServerEmpty?.(local);
         return;
       }
 
-      if (incomingHasItems || incoming.updatedAt > local.updatedAt) {
+      if (serverUpdatedAt >= local.updatedAt || (incomingHasItems && local.updatedAt === 0)) {
         const normalized: LibraryState = {
           likedTracks: Array.isArray(incoming.likedTracks) ? incoming.likedTracks : [],
           playlists: Array.isArray(incoming.playlists) ? incoming.playlists : [],
-          updatedAt: Number(incoming.updatedAt) || Date.now(),
+          joinedRooms: incomingJoined,
+          updatedAt: serverUpdatedAt || Date.now(),
         };
         libraryRef.current = normalized;
         setLibrary(normalized);
@@ -213,6 +356,7 @@ export function useLibrary(
   return {
     likedTracks: library.likedTracks,
     playlists: library.playlists,
+    joinedRooms: sanitizeJoinedRooms(library.joinedRooms),
     isImporting,
     libraryError,
     isLiked,
@@ -222,6 +366,8 @@ export function useLibrary(
     addTrackToPlaylist,
     removeTrackFromPlaylist,
     importYoutubePlaylist,
+    upsertJoinedRoom,
+    removeJoinedRoom,
     applySyncedLibrary,
     clearLibraryError,
   };
