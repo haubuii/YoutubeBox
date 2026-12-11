@@ -194,6 +194,8 @@ function YoutubeBoxShell() {
                 repeatMode={engine.repeatMode}
                 isShuffle={engine.isShuffle}
                 onSelectOutputDevice={engine.selectOutputDevice}
+                onRemoveDevice={engine.removeConnectedDevice}
+                isRefreshing={engine.isRefreshingDiscovery}
                 onJoinRoom={engine.joinRoom}
                 onRemoveJoinedRoom={(pin) => {
                   library.removeJoinedRoom(pin);
@@ -293,6 +295,7 @@ function YoutubeBoxShell() {
           if (engine.currentTrack) library.toggleLike(engine.currentTrack);
         }}
         onSelectOutputDevice={engine.selectOutputDevice}
+        onRemoveDevice={engine.removeConnectedDevice}
         onPlayQueueTrack={(track) => engine.playFromQueue(track)}
         onRemoveFromQueue={engine.removeFromQueue}
         onOpenRemoteHub={() => {

@@ -209,6 +209,7 @@ interface FullPlayerModalProps {
   onToggleAutoplay: () => void;
   onToggleLike: () => void;
   onSelectOutputDevice: (targetDeviceId: string) => void;
+  onRemoveDevice: (targetDeviceId: string, deviceName: string) => void;
   onPlayQueueTrack: (track: Track) => void;
   onRemoveFromQueue: (trackId: string) => void;
   onOpenRemoteHub: () => void;
@@ -252,6 +253,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
   onToggleAutoplay,
   onToggleLike,
   onSelectOutputDevice,
+  onRemoveDevice,
   onPlayQueueTrack,
   onRemoveFromQueue,
   onOpenRemoteHub,
@@ -879,6 +881,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                         onSelectOutputDevice(targetId);
                         setSideTab('queue');
                       }}
+                      onRemoveDevice={onRemoveDevice}
                       onOpenPairingSettings={onOpenRemoteHub}
                     />
                   )}
@@ -901,6 +904,7 @@ export const FullPlayerModal: React.FC<FullPlayerModalProps> = ({
                       onSelectOutputDevice(targetId);
                       setSubView('player');
                     }}
+                    onRemoveDevice={onRemoveDevice}
                     onOpenPairingSettings={onOpenRemoteHub}
                   />
                 </View>

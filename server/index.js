@@ -39,6 +39,8 @@ const {
 
 const DEFAULT_PORT = Number(process.env.PORT) || 3001;
 const WEB_DIST_DIR = path.resolve(__dirname, '..', 'dist');
+const iosHlsStore = new Map();
+const IOS_HLS_TTL_MS = 6 * 3600 * 1000;
 
 function extractSessionId(req) {
   const headerVal = req.headers['x-yb-session'];
@@ -102,6 +104,21 @@ function createApp() {
   app.get('/api/rooms', (req, res) => {
     const clientIp = extractRequestIp(req);
     res.json({ rooms: getActiveRoomsSummary(clientIp) });
+  });
+
+  app.get('/api/yt-visitor', async (_req, res) => {
+    try {
+      const swRes = await fetch('https://www.youtube.com/sw.js_data');
+      const swText = await swRes.text();
+      const match = swText.match(/"(Cg[a-zA-Z0-9_%-]+)"/);
+      res.json({ visitorData: match?.[1] || null });
+    } catch {
+      res.json({ visitorData: null });
+    }
+  });
+
+  app.post('/api/client-diag', (req, res) => {
+    res.json({ ok: true });
   });
 
   // 3. Ultra-Fast Search (~120ms InnerTube)
@@ -321,6 +338,52 @@ function createApp() {
     }
 
     pumpSilence();
+  });
+
+  // 7b. iOS Native AVPlayer fMP4 HLS Manifest Relay (`/api/stream/ios-hls` & `/api/stream/ios-hls/:sessionId/:hlsFile`)
+  app.post('/api/stream/ios-hls', (req, res) => {
+    const sessionId = extractSessionId(req);
+    const videoId = String(req.body?.videoId || '').trim();
+    const m3u8 = typeof req.body?.m3u8 === 'string' ? req.body.m3u8 : '';
+    if (!VIDEO_ID_REGEX.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid 11-character videoId' });
+    }
+    if (!m3u8.startsWith('#EXTM3U') || m3u8.length > 350000) {
+      return res.status(400).json({ error: 'Invalid HLS m3u8 manifest payload' });
+    }
+    const now = Date.now();
+    for (const [k, entry] of iosHlsStore.entries()) {
+      if (now - entry.updatedAt > IOS_HLS_TTL_MS) {
+        iosHlsStore.delete(k);
+      }
+    }
+    iosHlsStore.set(`${sessionId}:${videoId}`, { m3u8, updatedAt: now });
+    res.json({
+      ok: true,
+      hlsPath: `/api/stream/ios-hls/${encodeURIComponent(sessionId)}/${encodeURIComponent(videoId)}.m3u8`,
+    });
+  });
+
+  app.all('/api/stream/ios-hls/:sessionId/:hlsFile', (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return res.status(405).end();
+    }
+    const sid = sanitizeSessionId(String(req.params.sessionId || ''));
+    const vid = String(req.params.hlsFile || '').trim().replace(/\.m3u8$/i, '');
+    if (!VIDEO_ID_REGEX.test(vid)) {
+      return res.status(400).type('text/plain').send('Invalid videoId');
+    }
+    const entry = iosHlsStore.get(`${sid}:${vid}`);
+    if (!entry || Date.now() - entry.updatedAt > IOS_HLS_TTL_MS) {
+      if (entry) iosHlsStore.delete(`${sid}:${vid}`);
+      return res.status(404).type('text/plain').send('Not found');
+    }
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'HEAD') {
+      return res.status(200).end();
+    }
+    return res.status(200).send(entry.m3u8);
   });
 
   app.get('/api/stream/proxy', (req, res) => {

@@ -295,6 +295,82 @@ export const apiService = {
     return `${baseUrl}/api/stream/remote-mirror/${safeTag}.wav?duration=${safeDur}`;
   },
 
+  async registerIosHlsManifest(videoId: string, m3u8: string): Promise<string | null> {
+    const baseUrl = await this.resolveBaseUrl();
+    const ordered = baseUrl.startsWith('https://')
+      ? [baseUrl, CLOUD_SERVER_URL]
+      : [CLOUD_SERVER_URL, baseUrl];
+    const targets = Array.from(new Set(ordered));
+    for (const targetBase of targets) {
+      try {
+        const data = await fetchJsonWithTimeout<{ hlsPath?: string }>(
+          `${targetBase}/api/stream/ios-hls`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ videoId: videoId.trim(), m3u8 }),
+          },
+          8000
+        );
+        if (data.hlsPath) {
+          return data.hlsPath.startsWith('http')
+            ? data.hlsPath
+            : `${targetBase}${data.hlsPath}`;
+        }
+      } catch {
+        // Try next target (e.g. fallback from stale local dev server to HTTPS cloud worker)
+      }
+    }
+    return null;
+  },
+
+  async getYoutubeVisitorData(): Promise<string | null> {
+    const baseUrl = await this.resolveBaseUrl();
+    const ordered = baseUrl.startsWith('https://')
+      ? [baseUrl, CLOUD_SERVER_URL]
+      : [CLOUD_SERVER_URL, baseUrl];
+    for (const targetBase of Array.from(new Set(ordered))) {
+      try {
+        const data = await fetchJsonWithTimeout<{ visitorData?: string }>(
+          `${targetBase}/api/yt-visitor`,
+          { method: 'GET' },
+          5000
+        );
+        if (typeof data.visitorData === 'string' && data.visitorData.length > 10) {
+          return data.visitorData;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    return null;
+  },
+
+  reportClientDiag(event: string, details: Record<string, unknown> = {}): void {
+    (async () => {
+      try {
+        const baseUrl = await this.resolveBaseUrl();
+        const target = baseUrl.startsWith('https://') ? baseUrl : CLOUD_SERVER_URL;
+        await fetchJsonWithTimeout(
+          `${target}/api/client-diag`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              event,
+              platform: Platform.OS,
+              ts: Date.now(),
+              ...details,
+            }),
+          },
+          4000
+        );
+      } catch {
+        // Non-blocking diagnostic telemetry
+      }
+    })();
+  },
+
   getLockScreenArtworkUrl(track: Track): string {
     if (/^[a-zA-Z0-9_-]{11}$/.test(track.id)) {
       return `https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`;

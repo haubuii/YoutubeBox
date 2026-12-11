@@ -98,15 +98,54 @@ function getOrCreateRoom(roomCode) {
 }
 
 function serializeDevices(room) {
-  return Array.from(room.clients.values()).map((d) => ({
-    deviceId: d.deviceId,
-    deviceName: d.deviceName,
-    role: d.role,
-    platform: d.platform,
-    connectedAt: d.connectedAt,
-    accountName: d.accountName || null,
-    isGuest: Boolean(d.isGuest),
-  }));
+  const byId = new Map();
+  for (const [sock, d] of room.clients.entries()) {
+    if (sock.readyState !== WebSocket.OPEN) {
+      room.clients.delete(sock);
+      continue;
+    }
+    const prev = byId.get(d.deviceId);
+    if (!prev || d.connectedAt >= prev.info.connectedAt) {
+      if (prev) {
+        room.clients.delete(prev.sock);
+        try {
+          prev.sock.close(1000, 'Superseded by newer connection');
+        } catch {
+          // Ignore
+        }
+      }
+      byId.set(d.deviceId, { sock, info: d });
+    } else {
+      room.clients.delete(sock);
+      try {
+        sock.close(1000, 'Superseded by newer connection');
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  let hasSeenPlayer = false;
+  return Array.from(byId.values()).map(({ info }) => {
+    let role = info.role;
+    if (role === 'player') {
+      if (hasSeenPlayer) {
+        info.role = 'remote';
+        role = 'remote';
+      } else {
+        hasSeenPlayer = true;
+      }
+    }
+    return {
+      deviceId: info.deviceId,
+      deviceName: info.deviceName,
+      role,
+      platform: info.platform,
+      connectedAt: info.connectedAt,
+      accountName: info.accountName || null,
+      isGuest: Boolean(info.isGuest),
+    };
+  });
 }
 
 function sendJson(ws, payload) {
@@ -277,18 +316,36 @@ function attachWebSocketHub(httpServer) {
           }
         }
 
+        const incomingDeviceId = String(msg.deviceId || `dev_${Date.now()}`).slice(0, 48);
+
+        // Evict any stale ghost WebSocket from the SAME deviceId before checking active speaker!
+        let sameDeviceWasPlayer = false;
+        for (const [existingWs, existingInfo] of room.clients.entries()) {
+          if (existingWs !== ws && existingInfo.deviceId === incomingDeviceId) {
+            if (existingInfo.role === 'player') sameDeviceWasPlayer = true;
+            room.clients.delete(existingWs);
+            existingWs.__roomCode = null;
+            try {
+              existingWs.close(1000, 'Replaced by newer connection');
+            } catch {
+              // Ignore
+            }
+          }
+        }
+
         const existingPlayer = Array.from(room.clients.values()).find(
-          (d) => d.role === 'player'
+          (d) => d.role === 'player' && d.deviceId !== incomingDeviceId
         );
-        const requestedRole = msg.role === 'remote' ? 'remote' : 'player';
-        // Guests joining a host's personal room or devices joining a room with an active speaker start as Remote
+        const requestedRole =
+          msg.role === 'remote' && !sameDeviceWasPlayer ? 'remote' : 'player';
+        // Guests joining a host's personal room or devices joining a room with ANOTHER active speaker start as Remote
         const assignedRole =
           (requestedRole === 'player' && existingPlayer) || isGuestInOtherRoom
             ? 'remote'
             : requestedRole;
 
         const deviceInfo = {
-          deviceId: String(msg.deviceId || `dev_${Date.now()}`).slice(0, 48),
+          deviceId: incomingDeviceId,
           deviceName: String(msg.deviceName || 'Thiết bị YoutubeBox').slice(0, 40),
           role: assignedRole,
           platform: String(msg.platform || 'web').slice(0, 16),
@@ -332,6 +389,45 @@ function attachWebSocketHub(httpServer) {
       const room = rooms.get(activeCode);
       const sender = room.clients.get(ws);
       if (!sender) return;
+
+      if (msg.type === 'refresh_devices') {
+        broadcastToRoom(room, {
+          type: 'devices_updated',
+          devices: serializeDevices(room),
+        });
+        sendJson(ws, {
+          type: 'playback_synced',
+          playback: room.playback,
+          fromDeviceId: sender.deviceId,
+        });
+        return;
+      }
+
+      if (msg.type === 'remove_device' && typeof msg.targetDeviceId === 'string') {
+        const targetId = msg.targetDeviceId.trim();
+        if (!targetId || targetId === sender.deviceId) return;
+        for (const [otherWs, otherInfo] of room.clients.entries()) {
+          if (otherWs !== ws && otherInfo.deviceId === targetId) {
+            sendJson(otherWs, {
+              type: 'kicked_from_room',
+              byDeviceId: sender.deviceId,
+              byDeviceName: sender.deviceName,
+            });
+            room.clients.delete(otherWs);
+            otherWs.__roomCode = null;
+            try {
+              otherWs.close(4001, 'Removed by user');
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        broadcastToRoom(room, {
+          type: 'devices_updated',
+          devices: serializeDevices(room),
+        });
+        return;
+      }
 
       // 3. Role switch ('player' <-> 'remote') or device rename (Enforces Exclusive Single-Speaker Rule)
       if (msg.type === 'update_device') {

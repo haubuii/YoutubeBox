@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { ConnectedDevice } from '../types/music.types';
@@ -11,6 +11,7 @@ interface ConnectDeviceListProps {
   roomCode: string;
   wsRttMs: number | null;
   onSelectDevice: (targetDeviceId: string) => void;
+  onRemoveDevice?: (targetDeviceId: string, deviceName: string) => void;
   onOpenPairingSettings?: () => void;
 }
 
@@ -20,26 +21,40 @@ function getPlatformIcon(platform: string): keyof typeof Ionicons.glyphMap {
   return 'laptop-outline';
 }
 
+function deduplicateDevices(list: ConnectedDevice[]): ConnectedDevice[] {
+  const byId = new Map<string, ConnectedDevice>();
+  for (const d of list) {
+    const existing = byId.get(d.deviceId);
+    if (!existing || d.role === 'player' || d.connectedAt >= existing.connectedAt) {
+      byId.set(d.deviceId, d);
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export const ConnectDeviceList: React.FC<ConnectDeviceListProps> = ({
   devices,
   selfDeviceId,
   roomCode,
   wsRttMs,
   onSelectDevice,
+  onRemoveDevice,
   onOpenPairingSettings,
 }) => {
-  const activeSpeaker = devices.find((d) => d.role === 'player') ?? null;
+  const suppressNextPressIdRef = useRef<string | null>(null);
+  const uniqueDevices = deduplicateDevices(devices);
+  const activeSpeaker = uniqueDevices.find((d) => d.role === 'player') ?? null;
 
   // Ensure self is always shown even if WS is still handshaking
   const displayDevices: ConnectedDevice[] =
-    devices.length > 0
-      ? devices
+    uniqueDevices.length > 0
+      ? uniqueDevices
       : [
           {
             deviceId: selfDeviceId,
             deviceName: 'Thiết bị này',
             role: 'player',
-            platform: 'ios',
+            platform: 'web',
             connectedAt: Date.now(),
           },
         ];
@@ -71,9 +86,14 @@ export const ConnectDeviceList: React.FC<ConnectDeviceListProps> = ({
         </View>
       </GlassPanel>
 
-      <Text style={styles.sectionTitle}>
-        Chọn thiết bị để phát nhạc ({displayDevices.length})
-      </Text>
+      <View style={styles.sectionHeaderRow}>
+        <Text style={styles.sectionTitle}>
+          Chọn thiết bị để phát nhạc ({displayDevices.length})
+        </Text>
+        {onRemoveDevice && displayDevices.length > 1 && (
+          <Text style={styles.sectionHint}>Bấm giữ để xóa</Text>
+        )}
+      </View>
 
       <ScrollView
         showsVerticalScrollIndicator={false}
@@ -87,11 +107,28 @@ export const ConnectDeviceList: React.FC<ConnectDeviceListProps> = ({
           return (
             <Pressable
               key={dev.deviceId}
-              onPress={() => onSelectDevice(dev.deviceId)}
+              delayLongPress={420}
+              onPressIn={() => {
+                if (suppressNextPressIdRef.current === dev.deviceId) {
+                  suppressNextPressIdRef.current = null;
+                }
+              }}
+              onLongPress={() => {
+                if (!onRemoveDevice) return;
+                suppressNextPressIdRef.current = dev.deviceId;
+                onRemoveDevice(dev.deviceId, dev.deviceName);
+              }}
+              onPress={() => {
+                if (suppressNextPressIdRef.current === dev.deviceId) {
+                  suppressNextPressIdRef.current = null;
+                  return;
+                }
+                onSelectDevice(dev.deviceId);
+              }}
               style={({ pressed }) => [
                 styles.deviceCard,
                 isActiveSpeaker && styles.deviceCardActive,
-                pressed && { opacity: 0.82 },
+                pressed && { opacity: 0.78, transform: [{ scale: 0.992 }] },
               ]}
             >
               <View
@@ -124,10 +161,14 @@ export const ConnectDeviceList: React.FC<ConnectDeviceListProps> = ({
                   {dev.deviceName}
                   {isSelf ? ' (Thiết bị này)' : ''}
                 </Text>
-                <Text style={styles.deviceSub}>
+                <Text numberOfLines={1} style={styles.deviceSub}>
                   {isActiveSpeaker
-                    ? 'Loa chính đang phát âm thanh'
-                    : 'Chạm để chuyển nhạc sang thiết bị này'}
+                    ? isSelf
+                      ? 'Loa chính đang phát âm thanh'
+                      : 'Loa chính đang phát • Bấm giữ để xóa thiết bị'
+                    : isSelf
+                    ? 'Chạm để chuyển nhạc sang thiết bị này'
+                    : 'Chạm để chuyển nhạc • Bấm giữ để xóa thiết bị'}
                 </Text>
               </View>
 
@@ -212,13 +253,23 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     marginTop: 2,
   },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
   sectionTitle: {
     color: glassTheme.text.secondary,
     fontSize: 12.5,
     fontWeight: '700',
-    marginBottom: 10,
     textTransform: 'uppercase',
     letterSpacing: 0.5,
+  },
+  sectionHint: {
+    color: glassTheme.text.muted,
+    fontSize: 11.5,
+    fontWeight: '600',
   },
   listScroll: {
     flex: 1,

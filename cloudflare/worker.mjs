@@ -49,15 +49,15 @@ const YT_TV_CONTEXT = {
 };
 
 const YT_IOS_CLIENT = {
-  ua: 'com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)',
+  ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
   context: {
     client: {
       clientName: 'IOS',
-      clientVersion: '20.03.02',
+      clientVersion: '20.10.4',
       deviceMake: 'Apple',
       deviceModel: 'iPhone16,2',
       osName: 'iPhone',
-      osVersion: '18.2.1.22C161',
+      osVersion: '18.3.2.22D82',
       hl: 'vi',
       gl: 'VN',
     },
@@ -1486,6 +1486,21 @@ export class YoutubeBoxSessionDO extends DurableObject {
       sections,
     };
   }
+
+  async saveHlsManifest(videoId, m3u8) {
+    this.#writeJson(`hls:${videoId}`, { m3u8, updatedAt: Date.now() });
+    return true;
+  }
+
+  async getHlsManifest(videoId) {
+    const entry = this.#readJson(`hls:${videoId}`);
+    if (!entry?.m3u8) return null;
+    if (Date.now() - Number(entry.updatedAt || 0) > 6 * 3600 * 1000) {
+      this.#writeJson(`hls:${videoId}`, null);
+      return null;
+    }
+    return String(entry.m3u8);
+  }
 }
 
 // ============================================================================
@@ -1570,12 +1585,44 @@ export class YoutubeBoxRoomDO extends DurableObject {
 
   #getConnectedDevices() {
     const sockets = this.ctx.getWebSockets();
-    const list = [];
+    const byId = new Map();
     for (const ws of sockets) {
       const att = ws.deserializeAttachment();
-      if (att && att.deviceId) {
-        list.push(att);
+      if (!att || !att.deviceId || !att.joined) continue;
+      const prev = byId.get(att.deviceId);
+      if (!prev || (att.connectedAt || 0) >= (prev.att.connectedAt || 0)) {
+        if (prev) {
+          try {
+            prev.ws.serializeAttachment({ joined: false });
+            prev.ws.close(1000, 'Superseded duplicate socket');
+          } catch {
+            // Ignore
+          }
+        }
+        byId.set(att.deviceId, { ws, att });
+      } else {
+        try {
+          ws.serializeAttachment({ joined: false });
+          ws.close(1000, 'Superseded duplicate socket');
+        } catch {
+          // Ignore
+        }
       }
+    }
+
+    let hasSeenPlayer = false;
+    const list = [];
+    for (const { ws, att } of byId.values()) {
+      if (att.role === 'player') {
+        if (hasSeenPlayer) {
+          const fixed = { ...att, role: 'remote' };
+          ws.serializeAttachment(fixed);
+          list.push(fixed);
+          continue;
+        }
+        hasSeenPlayer = true;
+      }
+      list.push(att);
     }
     return list;
   }
@@ -1699,15 +1746,30 @@ export class YoutubeBoxRoomDO extends DurableObject {
         this.#writeJson('meta', meta);
       }
 
+      const incomingDeviceId = String(msg.deviceId || `dev_${Date.now()}`).slice(0, 48);
+
+      // Evict stale duplicate WebSocket(s) belonging to the SAME deviceId before checking existingPlayer!
+      let sameDeviceWasPlayer = false;
       const otherDevices = [];
       for (const otherWs of this.ctx.getWebSockets()) {
-        if (otherWs !== ws) {
-          const att = otherWs.deserializeAttachment();
-          if (att?.deviceId) otherDevices.push(att);
+        if (otherWs === ws) continue;
+        const att = otherWs.deserializeAttachment();
+        if (!att?.deviceId) continue;
+        if (att.deviceId === incomingDeviceId) {
+          if (att.role === 'player') sameDeviceWasPlayer = true;
+          try {
+            otherWs.serializeAttachment({ joined: false });
+            otherWs.close(1000, 'Replaced by newer connection');
+          } catch {
+            // Ignore
+          }
+          continue;
         }
+        otherDevices.push(att);
       }
       const existingPlayer = otherDevices.find((d) => d.role === 'player');
-      const requestedRole = msg.role === 'remote' ? 'remote' : 'player';
+      const requestedRole =
+        msg.role === 'remote' && !sameDeviceWasPlayer ? 'remote' : 'player';
       const assignedRole =
         (requestedRole === 'player' && existingPlayer) || isGuestInPersonal
           ? 'remote'
@@ -1718,7 +1780,7 @@ export class YoutubeBoxRoomDO extends DurableObject {
         roomCode: code,
         networkGroup: currentAtt.networkGroup || 'local',
         clientAccount,
-        deviceId: String(msg.deviceId || `dev_${Date.now()}`).slice(0, 48),
+        deviceId: incomingDeviceId,
         deviceName: String(msg.deviceName || 'Thiết bị YoutubeBox').slice(0, 40),
         role: assignedRole,
         platform: String(msg.platform || 'web').slice(0, 16),
@@ -1761,6 +1823,55 @@ export class YoutubeBoxRoomDO extends DurableObject {
 
     if (!currentAtt.deviceId) return;
 
+    if (msg.type === 'refresh_devices') {
+      const cleanDevices = this.#serializeDevices();
+      this.#broadcast({
+        type: 'devices_updated',
+        devices: cleanDevices,
+      });
+      ws.send(
+        JSON.stringify({
+          type: 'playback_synced',
+          playback: this.#getPlayback(),
+          fromDeviceId: currentAtt.deviceId,
+        })
+      );
+      return;
+    }
+
+    if (msg.type === 'remove_device' && typeof msg.targetDeviceId === 'string') {
+      const targetId = msg.targetDeviceId.trim();
+      if (!targetId || targetId === currentAtt.deviceId) return;
+      for (const otherWs of this.ctx.getWebSockets()) {
+        if (otherWs === ws) continue;
+        const att = otherWs.deserializeAttachment();
+        if (att?.deviceId === targetId) {
+          try {
+            otherWs.send(
+              JSON.stringify({
+                type: 'kicked_from_room',
+                byDeviceId: currentAtt.deviceId,
+                byDeviceName: currentAtt.deviceName,
+              })
+            );
+          } catch {
+            // Ignore
+          }
+          try {
+            otherWs.serializeAttachment({ joined: false });
+            otherWs.close(4001, 'Removed by user');
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      this.#broadcast({
+        type: 'devices_updated',
+        devices: this.#serializeDevices(),
+      });
+      return;
+    }
+
     if (msg.type === 'update_device') {
       const updatedSender = { ...currentAtt };
       if (typeof msg.deviceName === 'string' && msg.deviceName.trim()) {
@@ -1798,14 +1909,9 @@ export class YoutubeBoxRoomDO extends DurableObject {
     }
 
     if (msg.type === 'set_active_player' && typeof msg.targetDeviceId === 'string') {
-      let targetAtt = null;
-      for (const s of this.ctx.getWebSockets()) {
-        const att = s.deserializeAttachment();
-        if (att?.deviceId === msg.targetDeviceId) {
-          targetAtt = att;
-          break;
-        }
-      }
+      const cleanDevices = this.#getConnectedDevices();
+      const targetAtt =
+        cleanDevices.find((d) => d.deviceId === msg.targetDeviceId) || null;
       if (!targetAtt) return;
 
       const playback = this.#getPlayback();
@@ -1820,7 +1926,7 @@ export class YoutubeBoxRoomDO extends DurableObject {
 
       for (const clientWs of this.ctx.getWebSockets()) {
         const att = clientWs.deserializeAttachment();
-        if (!att?.deviceId) continue;
+        if (!att?.deviceId || !att.joined) continue;
         const nextRole = att.deviceId === targetAtt.deviceId ? 'player' : 'remote';
         clientWs.serializeAttachment({ ...att, role: nextRole });
         clientWs.send(
@@ -2137,9 +2243,78 @@ export default {
         return jsonResponse({ ...result, elapsedMs: Date.now() - started });
       }
 
+      // 6b. YouTube Visitor Data Fallback & Client Playback Diagnostics
+      if (pathname === '/api/yt-visitor' && request.method === 'GET') {
+        const swRes = await fetch('https://www.youtube.com/sw.js_data', {
+          headers: { 'User-Agent': WEB_UA },
+        });
+        const swText = await swRes.text();
+        const match = swText.match(/"(Cg[a-zA-Z0-9_%-]+)"/);
+        return jsonResponse({ visitorData: match?.[1] || null });
+      }
+
+      if (pathname === '/api/client-diag' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        console.log(
+          JSON.stringify({
+            type: 'client_diag',
+            sessionId: extractSessionId(request, url),
+            ...body,
+          })
+        );
+        return jsonResponse({ ok: true });
+      }
+
       // 7. Silent 16-bit PCM WAV Stream for iOS Dynamic Island & Lock Screen Remote Mode
       if (pathname.startsWith('/api/stream/remote-mirror/')) {
         return handleSilentWavMirrorRequest(request, url);
+      }
+
+      // 7b. iOS Native AVPlayer fMP4 HLS Manifest Relay (`/api/stream/ios-hls` & `/api/stream/ios-hls/:sid/:id.m3u8`)
+      if (pathname === '/api/stream/ios-hls' && request.method === 'POST') {
+        const sessionId = extractSessionId(request, url);
+        const body = await request.json().catch(() => ({}));
+        const videoId = String(body.videoId || '').trim();
+        const m3u8 = typeof body.m3u8 === 'string' ? body.m3u8 : '';
+        if (!VIDEO_ID_REGEX.test(videoId)) {
+          return jsonResponse({ error: 'Invalid 11-character videoId' }, 400);
+        }
+        if (!m3u8.startsWith('#EXTM3U') || m3u8.length > 350000) {
+          return jsonResponse({ error: 'Invalid HLS m3u8 manifest payload' }, 400);
+        }
+        const sessionStub = env.USER_SESSION.get(env.USER_SESSION.idFromName(sessionId));
+        await sessionStub.saveHlsManifest(videoId, m3u8);
+        return jsonResponse({
+          ok: true,
+          hlsPath: `/api/stream/ios-hls/${encodeURIComponent(sessionId)}/${encodeURIComponent(videoId)}.m3u8`,
+        });
+      }
+
+      if (pathname.startsWith('/api/stream/ios-hls/')) {
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response(null, { status: 405, headers: CORS_HEADERS });
+        }
+        const rest = pathname.slice('/api/stream/ios-hls/'.length).split('/');
+        const rawSid = rest[0] || '';
+        const rawFile = rest[1] || '';
+        const sid = sanitizeSessionId(decodeURIComponent(rawSid));
+        const vid = decodeURIComponent(rawFile).trim().replace(/\.m3u8$/i, '');
+        if (!VIDEO_ID_REGEX.test(vid)) {
+          return new Response('Invalid videoId', { status: 400, headers: CORS_HEADERS });
+        }
+        const sessionStub = env.USER_SESSION.get(env.USER_SESSION.idFromName(sid));
+        const m3u8 = await sessionStub.getHlsManifest(vid);
+        if (!m3u8) {
+          return new Response('Not found', { status: 404, headers: CORS_HEADERS });
+        }
+        return new Response(request.method === 'HEAD' ? null : m3u8, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...CORS_HEADERS,
+          },
+        });
       }
 
       // 8. Edge Audio Stream Fallback (`/api/stream`, `/api/stream/proxy`, `/api/stream/:id.m4a`)

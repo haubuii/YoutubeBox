@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -41,6 +43,8 @@ interface RemoteHubScreenProps {
   repeatMode: RepeatMode;
   isShuffle: boolean;
   onSelectOutputDevice: (targetDeviceId: string) => void;
+  onRemoveDevice: (targetDeviceId: string, deviceName: string) => void;
+  isRefreshing: boolean;
   onJoinRoom: (code: string) => void;
   onRemoveJoinedRoom: (roomPin: string) => void;
   onRegenerateRoom: () => void;
@@ -81,6 +85,8 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
   repeatMode,
   isShuffle,
   onSelectOutputDevice,
+  onRemoveDevice,
+  isRefreshing,
   onJoinRoom,
   onRemoveJoinedRoom,
   onRegenerateRoom,
@@ -127,8 +133,21 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
             Chọn bất kỳ máy nào trong phòng để phát nhạc như Spotify Connect
           </Text>
         </View>
-        <Pressable onPress={onRefreshDiscovery} hitSlop={8} style={styles.refreshBtn}>
-          <Ionicons name="refresh" size={19} color={glassTheme.text.primary} />
+        <Pressable
+          onPress={onRefreshDiscovery}
+          disabled={isRefreshing}
+          hitSlop={12}
+          style={({ pressed }) => [
+            styles.refreshBtn,
+            pressed && styles.refreshBtnPressed,
+            Platform.OS === 'web' && ({ cursor: 'pointer' } as object),
+          ]}
+        >
+          {isRefreshing ? (
+            <ActivityIndicator size="small" color={accentColor} />
+          ) : (
+            <Ionicons name="refresh" size={19} color={glassTheme.text.primary} />
+          )}
         </Pressable>
       </View>
 
@@ -157,6 +176,7 @@ export const RemoteHubScreen: React.FC<RemoteHubScreenProps> = ({
         roomCode={roomCode}
         wsRttMs={wsRttMs}
         onSelectDevice={onSelectOutputDevice}
+        onRemoveDevice={onRemoveDevice}
       />
 
       {/* 2. Live Wireless Transport Deck */}
@@ -669,14 +689,20 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   refreshBtn: {
-    width: 42,
-    height: 42,
+    width: 44,
+    height: 44,
     borderRadius: 13,
     backgroundColor: glassTheme.glass.surface,
     borderWidth: 1,
     borderColor: glassTheme.glass.borderStrong,
     alignItems: 'center',
     justifyContent: 'center',
+    zIndex: 10,
+  },
+  refreshBtnPressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.94 }],
+    backgroundColor: 'rgba(255,255,255,0.12)',
   },
   deckCard: {
     padding: 16,

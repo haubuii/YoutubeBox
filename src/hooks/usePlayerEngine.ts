@@ -27,7 +27,9 @@ import {
 import { apiService, httpToWsUrl } from '../services/apiService';
 import { directYoutubeClient } from '../services/directYoutubeClient';
 import {
+  installWebGestureUnlockHook,
   isDesktopWebBrowser,
+  unlockWebAudioAndIframe,
   WebYoutubeIframeController,
 } from '../services/webYoutubeIframePlayer';
 import { DeviceIdentity, storageService } from '../services/storageService';
@@ -175,6 +177,8 @@ export interface UsePlayerEngineResult {
 
   setDeviceRole: (role: DeviceRole) => Promise<void>;
   selectOutputDevice: (targetDeviceId: string) => Promise<void>;
+  removeConnectedDevice: (targetDeviceId: string, deviceName?: string) => void;
+  isRefreshingDiscovery: boolean;
   joinRoom: (code: string) => Promise<void>;
   leaveGuestRoom: () => Promise<void>;
   regenerateRoom: () => Promise<void>;
@@ -237,6 +241,7 @@ export function usePlayerEngine(
     error: null,
   });
   const [lastRemoteToast, setLastRemoteToast] = useState<string | null>(null);
+  const [isRefreshingDiscovery, setIsRefreshingDiscovery] = useState<boolean>(false);
   const [wsEpoch, setWsEpoch] = useState<number>(0);
 
   // Active Speaker engine refs (Native AudioPlaylist + Desktop Web YouTube IFrame + Web AudioPlayer fallback)
@@ -267,6 +272,7 @@ export function usePlayerEngine(
 
   const wsRef = useRef<WebSocket | null>(null);
   const loadGenRef = useRef<number>(0);
+  const loadingTrackIdRef = useRef<string | null>(null);
   const lastPulseAtRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const remoteAnchorRef = useRef<{ positionMs: number; at: number }>({
@@ -294,6 +300,7 @@ export function usePlayerEngine(
   const onLibraryReceivedRef = useRef(onLibraryReceived);
   const onRecordJoinedRoomRef = useRef(onRecordJoinedRoom);
   const manualVisitedPinRef = useRef<string | null>(null);
+  const kickedPausedRef = useRef<boolean>(false);
 
   currentTrackRef.current = currentTrack;
   queueRef.current = queue;
@@ -483,6 +490,7 @@ export function usePlayerEngine(
 
     const activeYtIframe = webYtIframeRef.current;
     webYtIframeRef.current = null;
+    loadingTrackIdRef.current = null;
     if (activeYtIframe) {
       activeYtIframe.destroy();
     }
@@ -528,11 +536,13 @@ export function usePlayerEngine(
       forceRefresh: boolean = false
     ): Promise<void> => {
       const gen = ++loadGenRef.current;
+      loadingTrackIdRef.current = track.id;
       setIsBuffering(true);
       setPlayerError(null);
 
       unloadRemoteMirrorPlayer();
       unloadLocalPlayer();
+      loadingTrackIdRef.current = track.id;
       await ensureBackgroundAudioSession();
 
       const metaDurationMs = Math.max(0, (track.durationSeconds || 0) * 1000);
@@ -553,17 +563,113 @@ export function usePlayerEngine(
         //    + Automatic Seamless Fallback to Server `.m4a` Proxy
         // =========================================================================
         if (Platform.OS !== 'web') {
-          let streamUrl: string | null = null;
-          if (!forceRefresh) {
-            streamUrl = await directYoutubeClient.resolveOnDeviceAudioUrl(
-              track.id,
-              false
-            );
-          }
+          let streamUrl = await directYoutubeClient.resolveOnDeviceAudioUrl(
+            track.id,
+            forceRefresh
+          );
           if (!streamUrl) {
             streamUrl = await apiService.getStreamProxyUrl(track.id, forceRefresh);
           }
           if (gen !== loadGenRef.current) return;
+
+          // If 3-slot AudioPlaylist stalled or failed on first attempt (`forceRefresh === true`),
+          // fall back to direct single-item AudioPlayer (which also surfaces native AVPlayer errors!)
+          if (forceRefresh) {
+            apiService.reportClientDiag('ios_fallback_single_start', {
+              videoId: track.id,
+            });
+            const singlePlayer = createAudioPlayer(
+              { uri: streamUrl },
+              {
+                updateInterval: 400,
+                keepAudioSessionActive: true,
+              }
+            );
+            singlePlayer.volume = volumeRef.current;
+            let pendingSeekSec = startMs > 800 ? startMs / 1000 : 0;
+            let reportedSinglePlaying = false;
+
+            const sub = singlePlayer.addListener(
+              'playbackStatusUpdate',
+              (status: AudioStatus) => {
+                if (gen !== loadGenRef.current) return;
+                if (status.error) {
+                  apiService.reportClientDiag('ios_single_error', {
+                    videoId: track.id,
+                    error: String(status.error),
+                  });
+                  setIsBuffering(false);
+                  setIsPlaying(false);
+                  isPlayingRef.current = false;
+                  setPlayerError(`Lỗi phát âm thanh trên iOS: ${String(status.error)}`);
+                  return;
+                }
+                if (status.isLoaded && pendingSeekSec > 0) {
+                  const s = pendingSeekSec;
+                  pendingSeekSec = 0;
+                  singlePlayer.seekTo(s).catch(() => {});
+                }
+                setIsBuffering(!status.isLoaded || Boolean(status.isBuffering));
+                const nowPlaying = Boolean(status.playing);
+                setIsPlaying(nowPlaying);
+                isPlayingRef.current = nowPlaying;
+
+                const currentMs = Math.max(0, Math.round((status.currentTime || 0) * 1000));
+                setPositionMs(currentMs);
+                positionMsRef.current = currentMs;
+
+                if (nowPlaying && currentMs > 50 && !reportedSinglePlaying) {
+                  reportedSinglePlaying = true;
+                  apiService.reportClientDiag('ios_single_playing', {
+                    videoId: track.id,
+                    currentMs,
+                  });
+                }
+
+                const reportedDurMs = Math.round((status.duration || 0) * 1000);
+                if (reportedDurMs > 0 && Number.isFinite(reportedDurMs)) {
+                  setDurationMs(reportedDurMs);
+                  durationMsRef.current = reportedDurMs;
+                }
+
+                if (
+                  nowPlaying &&
+                  Date.now() - lastPulseAtRef.current >= PLAYER_PULSE_INTERVAL_MS
+                ) {
+                  lastPulseAtRef.current = Date.now();
+                  pushPlayerSnapshot({
+                    currentTrack: track,
+                    isPlaying: true,
+                    positionMs: currentMs,
+                  });
+                }
+
+                if (status.didJustFinish && !status.loop) {
+                  onTrackEndedRef.current();
+                }
+              }
+            );
+
+            playerRef.current = singlePlayer;
+            statusSubRef.current = sub;
+            if (shouldPlay) {
+              singlePlayer.play();
+            } else {
+              setIsBuffering(false);
+            }
+            setIsPlaying(shouldPlay);
+            isPlayingRef.current = shouldPlay;
+            try {
+              singlePlayer.setActiveForLockScreen(true, lockMetadata, {
+                isLiveStream: false,
+                showSeekForward: true,
+                showSeekBackward: true,
+              });
+            } catch {
+              // Ignore
+            }
+            return;
+          }
 
           const canUseWavSentinel = apiService.supportsRemoteMirror();
           const prevSentinelUrl = canUseWavSentinel
@@ -610,15 +716,20 @@ export function usePlayerEngine(
           }
 
           let hasLoadedSlotOne = false;
+          let hasStartedSlotOne = false;
           let pendingInitialSeekSec = startMs > 800 ? startMs / 1000 : 0;
           let lastTickMs = Math.max(0, startMs);
 
           if (!forceRefresh) {
             nativeLoadTimeoutRef.current = setTimeout(() => {
-              if (gen === loadGenRef.current && !hasLoadedSlotOne) {
+              if (gen === loadGenRef.current && !hasStartedSlotOne) {
+                apiService.reportClientDiag('ios_playlist_stall_timeout', {
+                  videoId: track.id,
+                  hasLoadedSlotOne,
+                });
                 loadLocalAudio(track, startMs, shouldPlay, true).catch(() => {});
               }
-            }, 13000);
+            }, 6000);
           }
 
           const statusSub = playlist.addListener(
@@ -629,15 +740,27 @@ export function usePlayerEngine(
 
               if (status.isLoaded && !hasLoadedSlotOne) {
                 hasLoadedSlotOne = true;
-                if (nativeLoadTimeoutRef.current) {
-                  clearTimeout(nativeLoadTimeoutRef.current);
-                  nativeLoadTimeoutRef.current = null;
-                }
                 try {
                   playlist.updateLockScreenMetadata(lockMetadata);
                 } catch {
                   // Ignore metadata update error
                 }
+              }
+
+              const actuallyStarted = !shouldPlay
+                ? Boolean(status.isLoaded)
+                : Boolean(status.playing) && (status.currentTime || 0) > 0.05;
+
+              if (actuallyStarted && !hasStartedSlotOne) {
+                hasStartedSlotOne = true;
+                if (nativeLoadTimeoutRef.current) {
+                  clearTimeout(nativeLoadTimeoutRef.current);
+                  nativeLoadTimeoutRef.current = null;
+                }
+                apiService.reportClientDiag('ios_playlist_playing', {
+                  videoId: track.id,
+                  durationSec: Math.round(status.duration || 0),
+                });
               }
 
               if (status.isLoaded && pendingInitialSeekSec > 0) {
@@ -667,7 +790,7 @@ export function usePlayerEngine(
               }
 
               const outsideProgrammaticWindow =
-                hasLoadedSlotOne && Date.now() >= localProgrammaticUntilRef.current;
+                hasStartedSlotOne && Date.now() >= localProgrammaticUntilRef.current;
               const externalPlayToggled =
                 outsideProgrammaticWindow && nowPlaying !== prevPlaying;
               const externalLockScrubbed =
@@ -694,6 +817,21 @@ export function usePlayerEngine(
             ({ currentIndex }: { previousIndex: number; currentIndex: number }) => {
               if (gen !== loadGenRef.current) return;
               if (currentIndex === 1) return;
+
+              // If AVQueuePlayer auto-skipped Slot 1 to Slot 2 before Slot 1 ever started playing,
+              // immediately fall back to single-item AudioPlayer instead of swallowing the failure!
+              if (currentIndex === 2 && !hasStartedSlotOne) {
+                if (nativeLoadTimeoutRef.current) {
+                  clearTimeout(nativeLoadTimeoutRef.current);
+                  nativeLoadTimeoutRef.current = null;
+                }
+                apiService.reportClientDiag('ios_playlist_slot1_skipped', {
+                  videoId: track.id,
+                });
+                loadLocalAudio(track, startMs, shouldPlay, true).catch(() => {});
+                return;
+              }
+
               if (Date.now() < localProgrammaticUntilRef.current) return;
 
               if (currentIndex === 2) {
@@ -742,10 +880,11 @@ export function usePlayerEngine(
         }
 
         // =========================================================================
-        // 2. DESKTOP WEB: Official YouTube IFrame Engine (0 Server Bandwidth!)
-        //    + Instant `<250ms` Auto-Fallback to `.m4a` Proxy on VEVO/150 Restrict
+        // 2. ALL WEB BROWSERS (Desktop & Mobile Safari/Chrome):
+        //    Official YouTube IFrame Engine (0 Server Bandwidth, 0 Edge 502 blocks!)
+        //    + Seamless Auto-Fallback to `.m4a` Proxy on VEVO/150 Embed Restriction
         // =========================================================================
-        if (isDesktopWebBrowser() && !forceRefresh) {
+        if (!forceRefresh) {
           const ytController = new WebYoutubeIframeController(
             track.id,
             startMs > 800 ? startMs / 1000 : 0,
@@ -757,6 +896,9 @@ export function usePlayerEngine(
               setIsBuffering(!status.isLoaded || status.isBuffering);
               setIsPlaying(status.playing);
               isPlayingRef.current = status.playing;
+              if (status.playing) {
+                setPlayerError(null);
+              }
 
               const currentMs = Math.max(0, Math.round(status.currentTime * 1000));
               setPositionMs(currentMs);
@@ -789,6 +931,15 @@ export function usePlayerEngine(
               if (gen !== loadGenRef.current) return;
               loadLocalAudio(track, positionMsRef.current || startMs, shouldPlay, true).catch(
                 () => {}
+              );
+            },
+            () => {
+              if (gen !== loadGenRef.current) return;
+              setIsBuffering(false);
+              setIsPlaying(false);
+              isPlayingRef.current = false;
+              setPlayerError(
+                'Trình duyệt chặn tự phát âm thanh từ xa: Hãy chạm nút Play (▶) trên màn hình thiết bị này 1 lần để bật loa.'
               );
             }
           );
@@ -1787,6 +1938,7 @@ export function usePlayerEngine(
   // Initial Hydrate: Identity, Auth Session, Personal Google Room vs Guest Override
   useEffect(() => {
     let mounted = true;
+    installWebGestureUnlockHook();
     ensureBackgroundAudioSession().catch(() => {});
 
     (async () => {
@@ -2058,7 +2210,7 @@ export function usePlayerEngine(
     };
 
     const connect = async () => {
-      if (disposed) return;
+      if (disposed || kickedPausedRef.current) return;
       setWsStatus('connecting');
 
       const [baseUrl, sessionId] = await Promise.all([
@@ -2231,18 +2383,30 @@ export function usePlayerEngine(
             return;
           }
 
+          const wasAlreadyPlayer = deviceRoleRef.current === 'player';
           unloadRemoteMirrorPlayer();
           setDeviceRoleState('player');
           deviceRoleRef.current = 'player';
           storageService.saveDeviceRole('player').catch(() => {});
-          showRemoteToast('Thiết bị này đã trở thành Loa chính');
+          if (!wasAlreadyPlayer) {
+            showRemoteToast('Thiết bị này đã trở thành Loa chính');
+          }
 
           const trackToPlay = incomingSnap?.currentTrack ?? currentTrackRef.current;
           const startPos = incomingSnap?.positionMs ?? positionMsRef.current;
-          const shouldResume =
-            incomingSnap !== undefined ? Boolean(incomingSnap.isPlaying) : true;
+          const shouldResume = Boolean(trackToPlay);
+          const alreadyLoadedLocally =
+            wasAlreadyPlayer &&
+            trackToPlay &&
+            (loadingTrackIdRef.current === trackToPlay.id ||
+              (currentTrackRef.current?.id === trackToPlay.id &&
+                Boolean(
+                  nativePlaylistRef.current ??
+                    webYtIframeRef.current ??
+                    playerRef.current
+                )));
 
-          if (trackToPlay) {
+          if (trackToPlay && !alreadyLoadedLocally) {
             loadLocalAudio(trackToPlay, startPos, shouldResume, false)
               .then(() => {
                 pushPlayerSnapshot({ isPlaying: shouldResume, positionMs: startPos });
@@ -2287,6 +2451,31 @@ export function usePlayerEngine(
           return;
         }
 
+        if (msg.type === 'kicked_from_room') {
+          kickedPausedRef.current = true;
+          loadGenRef.current += 1;
+          setIsBuffering(false);
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          unloadLocalPlayer();
+          unloadRemoteMirrorPlayer();
+          setConnectedDevices([]);
+          setWsStatus('disconnected');
+          try {
+            sock.close();
+          } catch {
+            // Ignore
+          }
+          const actor =
+            typeof msg.byDeviceName === 'string' && msg.byDeviceName
+              ? msg.byDeviceName
+              : 'thiết bị khác';
+          showRemoteToast(
+            `Thiết bị này đã được gỡ khỏi phòng bởi "${actor}" (Bấm ↻ để kết nối lại)`
+          );
+          return;
+        }
+
         if (msg.type === 'youtube_auth_updated' && msg.auth) {
           const nextAuth = msg.auth as YoutubeAuthStatus;
           setYoutubeAuth(nextAuth);
@@ -2305,7 +2494,7 @@ export function usePlayerEngine(
 
       sock.onclose = () => {
         if (rttInterval) clearInterval(rttInterval);
-        if (disposed) return;
+        if (disposed || kickedPausedRef.current) return;
         setWsStatus('disconnected');
         reconnectTimer = setTimeout(connect, 2500);
       };
@@ -2408,8 +2597,18 @@ export function usePlayerEngine(
       });
 
       if (targetDeviceId === identityRef.current.deviceId) {
+        // Unlock WebAudio / YouTube IFrame synchronously inside user's tap gesture on Mobile Web!
+        unlockWebAudioAndIframe();
         if (!sent || deviceRoleRef.current !== 'player') {
           await setDeviceRole('player');
+        } else if (currentTrackRef.current && !isPlayingRef.current) {
+          await loadLocalAudio(
+            currentTrackRef.current,
+            positionMsRef.current,
+            true,
+            false
+          );
+          pushPlayerSnapshot({ isPlaying: true });
         }
       } else if (deviceRoleRef.current === 'player') {
         loadGenRef.current += 1;
@@ -2421,7 +2620,7 @@ export function usePlayerEngine(
         await storageService.saveDeviceRole('remote');
       }
     },
-    [sendWsJson, setDeviceRole, unloadLocalPlayer]
+    [loadLocalAudio, pushPlayerSnapshot, sendWsJson, setDeviceRole, unloadLocalPlayer]
   );
 
   const leaveGuestRoom = useCallback(async () => {
@@ -2533,10 +2732,56 @@ export function usePlayerEngine(
     [sendWsJson]
   );
 
+  const removeConnectedDevice = useCallback(
+    (targetDeviceId: string, deviceName?: string) => {
+      if (!targetDeviceId) return;
+      if (targetDeviceId === identityRef.current.deviceId) {
+        showRemoteToast('Không thể xóa thiết bị bạn đang trực tiếp sử dụng');
+        return;
+      }
+      setConnectedDevices((prev) =>
+        prev.filter((d) => d.deviceId !== targetDeviceId)
+      );
+      sendWsJson({
+        type: 'remove_device',
+        targetDeviceId,
+      });
+      showRemoteToast(
+        `Đã xóa thiết bị "${deviceName || targetDeviceId}" khỏi phòng`
+      );
+    },
+    [sendWsJson, showRemoteToast]
+  );
+
   const refreshDiscovery = useCallback(async () => {
-    const health = await apiService.checkHealth(true);
-    setServerHealth(health);
-  }, []);
+    setIsRefreshingDiscovery(true);
+    try {
+      const wasKicked = kickedPausedRef.current;
+      kickedPausedRef.current = false;
+
+      const wsOpen =
+        wsRef.current && wsRef.current.readyState === WebSocket.OPEN;
+      if (wasKicked || !wsOpen) {
+        setWsEpoch((n) => n + 1);
+      } else {
+        sendWsJson({ type: 'refresh_devices' });
+        sendWsJson({ type: 'ping', clientSentAt: Date.now() });
+      }
+
+      const [health, auth] = await Promise.all([
+        apiService.checkHealth(true),
+        apiService.getYoutubeAuthStatus().catch(() => null),
+      ]);
+      setServerHealth(health);
+      if (auth) {
+        setYoutubeAuth(auth);
+        youtubeAuthRef.current = auth;
+      }
+      showRemoteToast('Đã làm mới danh sách thiết bị & trạng thái phòng');
+    } finally {
+      setIsRefreshingDiscovery(false);
+    }
+  }, [sendWsJson, showRemoteToast]);
 
   const updateServerUrl = useCallback(async (customUrl: string | null) => {
     const health = await apiService.setCustomServerUrl(customUrl);
@@ -2647,6 +2892,8 @@ export function usePlayerEngine(
     dismissError,
     setDeviceRole,
     selectOutputDevice,
+    removeConnectedDevice,
+    isRefreshingDiscovery,
     joinRoom,
     leaveGuestRoom,
     regenerateRoom,

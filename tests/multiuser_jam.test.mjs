@@ -142,6 +142,38 @@ test('5. Multi-user isolation: auth status per session, guessed acct_ rooms bloc
   const received = await exec;
   assert.equal(received.command.track.addedBy, 'Guest Phone');
 
+  // Reconnecting with the SAME deviceId must NOT duplicate devices or self-demote Active Speaker!
+  const hostReconnect = new WebSocket(`${wsUrl}?sessionId=sess_test_host_000001`);
+  t.after(() => hostReconnect.terminate());
+  await new Promise((r) => hostReconnect.once('open', r));
+  const reconnWelcome = waitFor(hostReconnect, (m) => m.type === 'room_welcome');
+  hostReconnect.send(
+    JSON.stringify({
+      type: 'join_room',
+      roomCode: '551122',
+      deviceId: 'host_pc',
+      deviceName: 'Host PC',
+      role: 'player',
+      platform: 'web',
+    })
+  );
+  const rw = await reconnWelcome;
+  assert.equal(rw.assignedRole, 'player', 'Same deviceId reconnect keeps player role without muting');
+  assert.equal(rw.devices.length, 2, 'Zero duplicate ghost devices on reconnect');
+
+  // Long-press remove_device kicks target device and shrinks device list to 1
+  const kickedMsg = waitFor(guest, (m) => m.type === 'kicked_from_room');
+  const updatedAfterKick = waitFor(hostReconnect, (m) => m.type === 'devices_updated');
+  hostReconnect.send(
+    JSON.stringify({
+      type: 'remove_device',
+      targetDeviceId: 'guest_dev',
+    })
+  );
+  await kickedMsg;
+  const afterKick = await updatedAfterKick;
+  assert.equal(afterKick.devices.length, 1);
+
   // Same-network LAN room listing is disabled (only explicit visited PIN history is stored per account)
   const rooms = await (await fetch(`${base}/api/rooms`)).json();
   assert.deepEqual(rooms.rooms, []);

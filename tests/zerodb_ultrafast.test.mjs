@@ -358,4 +358,42 @@ test('3. End-to-End Sub-15ms WebSocket Room Pairing, Remote Control & Library Sy
   assert.equal(wavBytes.subarray(36, 40).toString('ascii'), 'data');
   // Bytes 44..63 must be pure 0x00 digital silence PCM samples
   assert.ok(wavBytes.subarray(44, 64).every((b) => b === 0));
+
+  // Test 8: iOS Native AVPlayer fMP4 HLS Manifest Relay (`/api/stream/ios-hls`)
+  const sampleM3u8 = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:10',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-INDEPENDENT-SEGMENTS',
+    '#EXT-X-MAP:URI="https://rr2---sn-test.googlevideo.com/videoplayback?itag=140&range=0-722"',
+    '#EXTINF:9.984,',
+    'https://rr2---sn-test.googlevideo.com/videoplayback?itag=140&range=7439-169713',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const hlsPostRes = await fetch(`${httpBase}/api/stream/ios-hls`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-YB-Session': 'sess_ios_test_123456',
+    },
+    body: JSON.stringify({ videoId: 'jfKfPfyJRdk', m3u8: sampleM3u8 }),
+  });
+  assert.equal(hlsPostRes.status, 200);
+  const hlsPostJson = await hlsPostRes.json();
+  assert.equal(hlsPostJson.ok, true);
+  assert.equal(
+    hlsPostJson.hlsPath,
+    '/api/stream/ios-hls/sess_ios_test_123456/jfKfPfyJRdk.m3u8'
+  );
+
+  // AVPlayer requests the `.m3u8` URL directly without X-YB-Session header
+  const hlsGetRes = await fetch(`${httpBase}${hlsPostJson.hlsPath}`);
+  assert.equal(hlsGetRes.status, 200);
+  assert.ok(
+    (hlsGetRes.headers.get('content-type') || '').includes('application/vnd.apple.mpegurl')
+  );
+  const hlsBody = await hlsGetRes.text();
+  assert.equal(hlsBody, sampleM3u8);
 });
